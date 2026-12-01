@@ -304,7 +304,16 @@ def _enrich(item, dynamic_target, target_taxonomy):
     """Fills in the navigation metadata and taxonomy every B5 payload set needs
     for B7/B9, without overwriting anything the LLM already returned. Takes its
     inputs as parameters (rather than closing over the generate_payloads loop
-    variables) so it can't silently pick up the wrong iteration's target."""
+    variables) so it can't silently pick up the wrong iteration's target.
+
+    A link to a static finding (`static_finding_id`) is never taken from the
+    model's answer, and is never guessed from the keyword match used for the
+    prompt hint: a keyword match doesn't prove which finding a payload tests.
+    It is only carried over if the dynamic target itself already names one
+    (none does yet - a later step adds real links)."""
+    item.pop("static_finding_id", None)
+    if dynamic_target.get("static_finding_id"):
+        item["static_finding_id"] = dynamic_target["static_finding_id"]
     item.setdefault("target", dynamic_target["target"])
     item.setdefault("target_desc", dynamic_target["target"])
     item.setdefault("page_url", dynamic_target.get("page_url"))

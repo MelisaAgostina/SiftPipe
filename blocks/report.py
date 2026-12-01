@@ -103,9 +103,7 @@ REPORT_STRINGS = {
         "screenshot_unavailable": "Screenshot no longer available (overwritten by a later run of this target).",
         "appendix_heading": "Appendix — CWE reference definitions",
         "appendix_lede": (
-            "Canonical definitions from MITRE's CWE database for the "
-            "weakness classes cited in this report — the same "
-            "grounding text used by the correlation engine's LLM judge."
+            "Canonical definitions from MITRE's CWE database for the weakness classes cited in this report."
         ),
         "disclaimer": (
             "This report was generated automatically by SiftPipe from live "
@@ -115,7 +113,21 @@ REPORT_STRINGS = {
             "CWE/OWASP Top 10:2025 taxonomy; they are a starting point "
             "for manual triage, not a certification of security posture."
         ),
-        "classification": {"CONFIRMED": "CONFIRMED", "POSSIBLE": "POSSIBLE", "DESCARTED": "DISCARDED"},
+        "classification": {
+            "CONFIRMED": "CONFIRMED",
+            "POSSIBLE": "POSSIBLE",
+            "DESCARTED": "DISCARDED",
+            "NOT_TESTED": "NOT TESTED",
+        },
+        "stat_not_tested": "Not tested",
+        "col_reason": "Reason",
+        "not_tested_heading": "Attempts that could not be tested",
+        "not_tested_note": (
+            "These attempts failed or could not be judged (for example a timeout, "
+            "a reply that could not be read, or an AI review that errored). "
+            "They are not evidence that anything is safe, and they are not counted "
+            "as confirmed or discarded. Re-run them before drawing conclusions."
+        ),
         "severity": {"HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW"},
         "no_findings": "This run finished without any findings to show.",
     },
@@ -206,8 +218,7 @@ REPORT_STRINGS = {
         "appendix_lede": (
             "Definiciones canónicas de la base de datos CWE de MITRE "
             "(traducidas) para las clases de debilidad citadas en este "
-            "informe — el mismo texto de referencia que usa el juez "
-            "LLM del motor de correlación."
+            "informe."
         ),
         "disclaimer": (
             "Este informe fue generado automáticamente por SiftPipe a "
@@ -219,7 +230,21 @@ REPORT_STRINGS = {
             "para la revisión manual, no una certificación de la postura "
             "de seguridad."
         ),
-        "classification": {"CONFIRMED": "CONFIRMADO", "POSSIBLE": "POSIBLE", "DESCARTED": "DESCARTADO"},
+        "classification": {
+            "CONFIRMED": "CONFIRMADO",
+            "POSSIBLE": "POSIBLE",
+            "DESCARTED": "DESCARTADO",
+            "NOT_TESTED": "NO PROBADO",
+        },
+        "stat_not_tested": "No probados",
+        "col_reason": "Motivo",
+        "not_tested_heading": "Intentos que no se pudieron probar",
+        "not_tested_note": (
+            "Estos intentos fallaron o no pudieron evaluarse (por ejemplo un "
+            "tiempo de espera agotado, una respuesta ilegible o una revisión de IA "
+            "con error). No son evidencia de que algo sea seguro y no se cuentan "
+            "como confirmados ni descartados. Vuelva a ejecutarlos antes de sacar conclusiones."
+        ),
         "severity": {"HIGH": "ALTA", "MEDIUM": "MEDIA", "LOW": "BAJA"},
         "no_findings": "Esta corrida finalizó sin hallazgos para mostrar.",
     },
@@ -462,6 +487,8 @@ def _classification_chip_class(classification):
         return "confirmed"
     if key == "DESCARTED":
         return "discarded"
+    if key == "NOT_TESTED":
+        return "not-tested"
     return "possible"
 
 
@@ -730,6 +757,30 @@ def _rest_table_html(entries, lang):
   <div class="rest-note">{_esc(strings["rest_note"])}</div>"""
 
 
+def _not_tested_table_html(entries, lang):
+    """Attempts that could not be tested, with the reason B8 recorded. Listed
+    even when no static finding is linked to them."""
+    strings = REPORT_STRINGS[lang]
+    rows = []
+    for entry in entries:
+        reason = _clean_evidence_snippet(entry.get("evidence")) or "—"
+        rows.append(
+            "<tr>"
+            f"<td>{_esc(entry.get('vulnerability') or 'Unknown')}</td>"
+            f'<td class="mono">{_esc(entry.get("target") or "—")}</td>'
+            f"<td>{_esc(_classification_label(entry.get('classification'), lang))}</td>"
+            f"<td>{_esc(reason)}</td>"
+            "</tr>"
+        )
+    return f"""
+  <h3>{_esc(strings["not_tested_heading"])}</h3>
+  <table class="rest-table">
+    <thead><tr><th>{_esc(strings["col_vulnerability"])}</th><th>{_esc(strings["col_file"])}</th><th>{_esc(strings["col_class"])}</th><th>{_esc(strings["col_reason"])}</th></tr></thead>
+    <tbody>{"".join(rows)}</tbody>
+  </table>
+  <div class="rest-note">{_esc(strings["not_tested_note"])}</div>"""
+
+
 def build_report_html(run: dict, lang: str = "en") -> str:
     if lang not in REPORT_STRINGS:
         lang = "en"
@@ -740,6 +791,14 @@ def build_report_html(run: dict, lang: str = "en") -> str:
 
     target = run.get("target")
     target_label = TARGET_LABELS.get(target, target or "unknown")
+
+    # Attempts that could not be tested are listed in their own section and
+    # kept out of every count below: they are neither confirmed, possible nor
+    # discarded, and not "evaluated" either.
+    not_tested_entries = [r for r in results if (r.get("classification") or "").upper() == "NOT_TESTED"]
+    all_results = results
+    results = [r for r in results if (r.get("classification") or "").upper() != "NOT_TESTED"]
+    not_tested = len(not_tested_entries)
 
     total = len(results)
     confirmed = sum(1 for r in results if (r.get("classification") or "").upper() == "CONFIRMED")
@@ -779,10 +838,18 @@ def build_report_html(run: dict, lang: str = "en") -> str:
         findings_html += _possible_list_html(possible_rest, lang)
     if discarded_rest:
         findings_html += _rest_table_html(discarded_rest, lang)
-    if not results:
+    if not_tested_entries:
+        findings_html += _not_tested_table_html(not_tested_entries, lang)
+    if not all_results:
         findings_html = f'<p class="muted">{_esc(strings["no_findings"])}</p>'
 
     recommendations_html = _recommendations_html(results, lang)
+    not_tested_tile_html = (
+        f'<div class="stat-tile not-tested"><div class="stat-num">{not_tested}</div>'
+        f'<div class="stat-label">{_esc(strings["stat_not_tested"])}</div></div>'
+        if not_tested
+        else ""
+    )
 
     owasp_html = "".join(
         f'<div class="owasp-row"><span><span class="owasp-cat">{_esc(cat)}</span>{_esc(_owasp_display(cat, lang) or cat)}</span><span class="owasp-count">{count}</span></div>'
@@ -838,6 +905,7 @@ def build_report_html(run: dict, lang: str = "en") -> str:
     <div class="stat-tile confirmed"><div class="stat-num">{confirmed}</div><div class="stat-label">{_esc(strings["stat_confirmed"])}</div></div>
     <div class="stat-tile possible"><div class="stat-num">{possible}</div><div class="stat-label">{_esc(strings["stat_possible"])}</div></div>
     <div class="stat-tile discarded"><div class="stat-num">{discarded}</div><div class="stat-label">{_esc(strings["stat_discarded"])}</div></div>
+    {not_tested_tile_html}
   </div>
 
   <h3>{_esc(strings["severity_heading"])}</h3>
@@ -936,7 +1004,7 @@ _CSS = """
   .meta-row dt { font-size: 10px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink-faint); margin: 0 0 3px; }
   .meta-row dd { margin: 0; font-family: 'IBM Plex Mono', Consolas, monospace; font-size: 12px; color: var(--ink); }
   .section-break { border-top: 1px solid var(--rule); margin: 30px 0; page-break-before: always; }
-  .stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--rule);
+  .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 1px; background: var(--rule);
     border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; margin: 16px 0 20px; page-break-inside: avoid; }
   .stat-tile { background: var(--page-bg); padding: 14px 12px; }
   .stat-num { font-family: 'Merriweather', Georgia, serif; font-size: 26px; font-weight: 600; line-height: 1; }
@@ -944,6 +1012,7 @@ _CSS = """
   .stat-tile.confirmed .stat-num { color: var(--sev-high-fg); }
   .stat-tile.possible .stat-num { color: var(--sev-medium-fg); }
   .stat-tile.discarded .stat-num { color: var(--ink-muted); }
+  .stat-tile.not-tested .stat-num { color: var(--ink-faint); }
   .sev-bar { display: flex; height: 8px; border-radius: 3px; overflow: hidden; margin: 8px 0 10px; background: var(--chip-bg); }
   .sev-bar span.high { background: var(--sev-high-line); }
   .sev-bar span.medium { background: var(--sev-medium-line); }
@@ -976,6 +1045,7 @@ _CSS = """
   .chip.possible { background: var(--sev-medium-bg); color: var(--sev-medium-fg); }
   .chip.confirmed { background: var(--sev-high-bg); color: var(--sev-high-fg); }
   .chip.discarded { background: var(--status-discarded-bg); color: var(--status-discarded-fg); }
+  .chip.not-tested { background: var(--chip-bg); color: var(--ink-faint); border: 1px dashed var(--rule); }
   .chip.sev-high { background: var(--sev-high-bg); color: var(--sev-high-fg); }
   .chip.sev-medium { background: var(--sev-medium-bg); color: var(--sev-medium-fg); }
   .chip.sev-low { background: var(--sev-low-bg); color: var(--sev-low-fg); }

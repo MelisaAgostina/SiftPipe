@@ -142,3 +142,18 @@ describe("mapB9Entry", () => {
     expect(ui.rationale).toBe("why it was matched");
   });
 });
+
+describe("mapB9Entry - NOT_TESTED", () => {
+  it("shows a NOT_TESTED classification as NOT TESTED, with its own tone (never the discarded one)", () => {
+    const ui = mapB9Entry(b9Entry({ classification: "NOT_TESTED", source: "Not tested" }));
+    expect(ui.bannerLabel).toBe("NOT TESTED");
+    expect(ui.tone).toBe("error");
+    expect(ui.tone).not.toBe("descartada");
+  });
+
+  it("still maps an entry from a run saved before NOT_TESTED existed (no new fields)", () => {
+    const ui = mapB9Entry(b9Entry({ classification: "POSSIBLE", match_tier: "owasp" }));
+    expect(ui.bannerLabel).toBe("POSSIBLE");
+    expect(ui.tone).toBe("posible");
+  });
+});

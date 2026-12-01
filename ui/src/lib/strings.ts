@@ -96,6 +96,7 @@ export type Strings = {
     statConfirmed: string;
     statFalsePositives: string;
     statTotalAnalyzed: string;
+    statNotTested: string;
     hybridMatchNote: (matchTier: string) => string;
     filterClassificationLabel: string;
     filterSeverityLabel: string;

@@ -397,6 +397,26 @@ class TestGeneratePayloads(unittest.TestCase):
         self.assertEqual(saved, output)
 
     @patch.object(gp, "ask_llm")
+    def test_a_finding_link_made_up_by_the_model_is_dropped(self, mock_ask_llm):
+        mock_ask_llm.return_value = {"payloads": ["x"], "static_finding_id": "sf-made-up-by-the-model"}
+
+        output = gp.generate_payloads(client=object())
+
+        self.assertNotIn("static_finding_id", output["payloads"][0])
+
+    @patch.object(gp, "ask_llm")
+    def test_a_keyword_related_static_finding_is_not_turned_into_a_link(self, mock_ask_llm):
+        with open("results/mattermost_B3_static.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {"findings": [{"file": "query.go", "line": 3, "vulnerability": "Injection", "confidence": "high"}]}, f
+            )
+        mock_ask_llm.return_value = {"payloads": ["' OR 1=1 --"], "rationale": "test"}
+
+        output = gp.generate_payloads(client=object())
+
+        self.assertNotIn("static_finding_id", output["payloads"][0])
+
+    @patch.object(gp, "ask_llm")
     def test_target_is_tagged_with_taxonomy_from_related_static_finding(self, mock_ask_llm):
         with open("results/mattermost_B3_static.json", "w", encoding="utf-8") as f:
             json.dump(

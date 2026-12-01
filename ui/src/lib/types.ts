@@ -163,9 +163,12 @@ export type B8Finding = {
 };
 export type B8Result = { status: "complete"; total_analyzed: number; findings: B8Finding[] };
 
-export type B9Classification = "CONFIRMED" | "POSSIBLE" | "DESCARTED";
+// "NOT_TESTED": the attempt failed or could not be judged (timeout, unreadable
+// reply, AI error...). It is neither confirmed nor discarded and never changes
+// a static finding. Runs saved before it existed simply never contain it.
+export type B9Classification = "CONFIRMED" | "POSSIBLE" | "DESCARTED" | "NOT_TESTED";
 export type B9Source =
-  "Hybrid (Static + Dynamic)" | "Dynamic" | "Static (False Positive)" | "Static";
+  "Hybrid (Static + Dynamic)" | "Dynamic" | "Static (False Positive)" | "Static" | "Not tested";
 export type B9Entry = {
   vulnerability: string;
   cwe_id: string | null;
@@ -177,7 +180,10 @@ export type B9Entry = {
   classification: B9Classification;
   confidence: string; // real observed value includes "MEDIUM " with a trailing space — don't silently trim
   source: B9Source;
-  match_tier: "cwe" | "judge" | "owasp" | "text" | "none";
+  // "exact": the attempt named this exact static finding (the only tier new
+  // runs produce besides "none"). cwe/judge/owasp/text only appear in runs
+  // saved before exact linking.
+  match_tier: "exact" | "cwe" | "judge" | "owasp" | "text" | "none";
   score: number; // 0-1, 3 decimals
   severity: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW";
   evidence: string;
@@ -191,7 +197,18 @@ export type B9Entry = {
     file: string | null;
     line: number | null;
     vulnerability: string | null;
+    finding_id?: string;
   } | null;
+  // The exact static finding this attempt tested, when it named one.
+  static_finding_id?: string | null;
+  // Same-type static findings, listed for reading only - never a link.
+  related_static_findings?: {
+    finding_id: string;
+    file: string | null;
+    line: number | null;
+    vulnerability: string | null;
+    basis: "cwe" | "owasp";
+  }[];
 };
 export type B9Judgment = { verdict: "yes" | "no" | null; rationale: string };
 export type B9Result = {

@@ -32,6 +32,13 @@ class TestComputeScore(unittest.TestCase):
         )
         self.assertEqual(severity, "CRITICAL")
 
+    def test_exact_link_tier_scores_like_the_old_top_tier_and_is_labelled_really_high(self):
+        kwargs = dict(static_confidence="high", dynamic_result="confirmed", dynamic_confidence="high")
+        self.assertEqual(compute_score(match_tier="exact", **kwargs), compute_score(match_tier="cwe", **kwargs))
+        from blocks.scoring import confidence_for_match
+
+        self.assertEqual(confidence_for_match("exact"), "REALLY HIGH")
+
     def test_weakest_case_is_discarded_with_no_correlation(self):
         score, severity = compute_score(
             static_confidence=None,

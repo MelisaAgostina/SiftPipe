@@ -1,7 +1,8 @@
+import hashlib
 import json
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
@@ -214,6 +215,143 @@ def _is_submission_response(response, base_url):
     return True
 
 
+def _normalize_payload_text(value):
+    """Browsers turn "\n" in a textarea into "\r\n" on submit, and chat/form
+    apps often trim; compare on a normalised form so that alone never makes a
+    real reply look unrelated."""
+    return value.replace("\r\n", "\n").strip()
+
+
+def _json_string_values(obj, depth=0):
+    """Every string value inside parsed JSON, including JSON that was itself
+    stored inside a string value (Mattermost's `props` does this)."""
+    if isinstance(obj, str):
+        yield obj
+        if depth < 3 and obj[:1] in ("{", "["):
+            try:
+                inner = json.loads(obj)
+            except ValueError:
+                return
+            yield from _json_string_values(inner, depth + 1)
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _json_string_values(value, depth)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from _json_string_values(value, depth)
+
+
+def _multipart_text_values(text, content_type):
+    """Text of each part of a multipart/form-data body (best effort)."""
+    match = re.search(r"boundary=([^;]+)", content_type or "", re.IGNORECASE)
+    if match:
+        boundary = "--" + match.group(1).strip().strip('"')
+    elif text.startswith("--"):
+        boundary = text.split("\r\n", 1)[0].strip()
+    else:
+        return []
+    values = []
+    for part in text.split(boundary):
+        if "\r\n\r\n" not in part:
+            continue
+        values.append(part.split("\r\n\r\n", 1)[1].rstrip("\r\n").removesuffix("--").rstrip("\r\n"))
+    return values
+
+
+def _request_carries_payload(request, payload):
+    """
+    True only if this request's body, once decoded, holds the attempt's
+    payload as a whole value - raw, JSON (escapes and JSON-inside-a-string
+    included), URL-encoded form or multipart. This is what ties a reply to
+    the attempt: a background request (a status poll, a typing indicator)
+    that fires around the same time has a body with no such value, so it can
+    never be mistaken for the reply. Whole-value equality (not "contains"), so
+    a short payload can't match by accident inside an unrelated field.
+    """
+    want = _normalize_payload_text(payload or "")
+    if not want:
+        return False
+    try:
+        raw = request.post_data_buffer
+    except Exception:
+        return False
+    if not raw:
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        content_type = (request.headers or {}).get("content-type", "")
+    except Exception:
+        content_type = ""
+
+    candidates = [text]
+    try:
+        candidates.extend(_json_string_values(json.loads(text)))
+    except ValueError:
+        pass
+    candidates.extend(value for _key, value in parse_qsl(text, keep_blank_values=True))
+    candidates.extend(_multipart_text_values(text, content_type))
+
+    for candidate in candidates:
+        if _normalize_payload_text(candidate) == want:
+            return True
+        if _normalize_payload_text(unquote_plus(candidate)) == want:
+            return True
+    return False
+
+
+def _is_reply_to_attempt(response, base_url, payload):
+    """A same-origin, non-static POST reply whose request carried this
+    attempt's own payload. Replaces taking the first POST reply that arrives
+    (_is_submission_response alone), which in a real Mattermost run was an
+    unrelated online-status update every time."""
+    return _is_submission_response(response, base_url) and _request_carries_payload(response.request, payload)
+
+
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+_MAX_REDIRECT_HOPS = 10
+
+
+def _resolve_reply(page, response, base_url):
+    """
+    Turns the tied POST reply into the reply to read. A normal reply is used
+    as is. A redirect (Django-style POST -> 302 -> page) has no readable body,
+    so the page the browser was sent to is used - but only by walking the
+    request's own redirect chain (request.redirected_to), which is created by
+    the server's redirect to *this* POST. A later GET that merely arrives
+    afterwards is never in that chain, so it's never used.
+    Returns (reply_response_or_None, chain, problem_or_None).
+    """
+    chain = [{"status": response.status, "url": response.url}]
+    current = response
+    hops = 0
+    while current.status in _REDIRECT_STATUSES:
+        if hops == 0:
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=8000)
+            except Exception:
+                pass  # chain is checked below either way
+        if hops >= _MAX_REDIRECT_HOPS:
+            return None, chain, "redirect chain too long"
+        try:
+            nxt_request = current.request.redirected_to
+            nxt = nxt_request.response() if nxt_request is not None else None
+        except Exception as e:
+            return None, chain, f"redirect chain unreadable: {e}"
+        if nxt is None:
+            return None, chain, f"redirect chain broken after HTTP {current.status}: no follow-up response"
+        if not is_same_origin(nxt.url, base_url):
+            return None, chain, "redirect chain left the target origin"
+        chain.append({"status": nxt.status, "url": nxt.url})
+        current = nxt
+        hops += 1
+    return current, chain, None
+
+
+def _reply_fingerprint(status, body):
+    """Identifies exactly which reply a verdict was based on."""
+    return hashlib.sha256(f"{status}\n{body}".encode("utf-8", errors="replace")).hexdigest()
+
+
 def _disable_client_validation(page, input_selector):
     """
     Sets noValidate=true on the injected field's enclosing <form>, if any.
@@ -390,6 +528,14 @@ def _execute_one(browser, storage_state, page_url, input_selector, payload, pid,
         "screenshot_path": f"{base}/dynamic/screenshot_{pid}.png",
         "video_path": None,
         "error": None,
+        # Proof the saved reply belongs to this attempt (see _is_reply_to_attempt /
+        # _resolve_reply). reply_verified is True only when a reply was tied to
+        # this attempt's own request AND its body could be read.
+        "reply_verified": False,
+        "reply_url": None,
+        "reply_via_redirect": False,
+        "reply_chain": [],
+        "reply_sha256": None,
     }
 
     context = browser.new_context(storage_state=storage_state, record_video_dir=f"{base}/videos/")
@@ -407,23 +553,34 @@ def _execute_one(browser, storage_state, page_url, input_selector, payload, pid,
 
         try:
             with page.expect_response(
-                lambda r: _is_submission_response(r, target_profile.base_url), timeout=8000
+                lambda r: _is_reply_to_attempt(r, target_profile.base_url, payload), timeout=8000
             ) as response_info:
                 _submit(page, input_selector)
-            response = response_info.value
-            result["status_code"] = response.status
-            try:
-                result["content_type"] = response.headers.get("content-type", "")
-            except Exception:
-                pass  # content_type just stays "" - only used to sharpen XSS detection, never load-bearing
-            try:
-                result["response_body"] = response.text()
-            except Exception as body_err:
-                result["error"] = f"Could not read response body: {body_err}"
+            posted = response_info.value
+            reply, chain, problem = _resolve_reply(page, posted, target_profile.base_url)
+            result["reply_chain"] = chain
+            if reply is None:
+                # The POST was tied to this attempt but nothing readable
+                # follows from it - not tested, never fall back to some other reply.
+                result["error"] = f"Reply could not be tied to this attempt: {problem}"
+            else:
+                result["status_code"] = reply.status
+                result["reply_url"] = reply.url
+                result["reply_via_redirect"] = reply is not posted
+                try:
+                    result["content_type"] = reply.headers.get("content-type", "")
+                except Exception:
+                    pass  # content_type just stays "" - only used to sharpen XSS detection, never load-bearing
+                try:
+                    result["response_body"] = reply.text()
+                    result["reply_verified"] = True
+                    result["reply_sha256"] = _reply_fingerprint(reply.status, result["response_body"])
+                except Exception as body_err:
+                    result["error"] = f"Could not read response body: {body_err}"
         except PlaywrightTimeoutError:
             # Surfaced explicitly instead of silently leaving status_code/response_body
             # empty, which looked identical to "submitted cleanly, nothing to report".
-            result["error"] = "No matching same-origin POST response observed within 8s"
+            result["error"] = "No matching same-origin POST response carrying this payload observed within 8s"
 
         page.wait_for_timeout(500)  # let the UI settle before the screenshot
         os.makedirs(f"{base}/dynamic", exist_ok=True)
@@ -672,7 +829,7 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                     browser, None, page_url, selector, "siftpipe_probe", anon_pid, target_profile, run_id
                 )
                 anon_status = anon_r.get("status_code")
-                if anon_status is not None and 200 <= anon_status < 300:
+                if anon_status is not None and 200 <= anon_status < 300 and anon_r.get("reply_verified"):
                     anomalies += 1
                     vuln_taxonomy = infer_taxonomy({"vulnerability": "Broken_Access_Control"})
                     anon_finding = {
@@ -681,6 +838,7 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                         "endpoint": page_url,
                         "field_id": field_id,
                         "payload": "siftpipe_probe",
+                        "static_finding_id": item.get("static_finding_id"),
                         "vulnerability": "Broken_Access_Control",
                         "cwe_id": vuln_taxonomy["cwe_id"],
                         "owasp_category": vuln_taxonomy["owasp_category"],
@@ -776,7 +934,10 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                     # showing Mattermost's loading skeleton, not the real page),
                     # and it silently reported as "0 anomalies" instead of
                     # "N attempts never reached the target".
-                    inconclusive = status is None
+                    # Also inconclusive when a reply was tied to the attempt but
+                    # its body couldn't be read: nothing to judge, so it must not
+                    # fall through to "no anomaly -> discarded" downstream.
+                    inconclusive = status is None or not raw_r.get("reply_verified")
 
                     # Map to vulnerability label for B8/B9 matching
                     if "SQLi" in detections:
@@ -806,6 +967,7 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                         "endpoint": page_url,
                         "field_id": field_id,
                         "payload": payload,
+                        "static_finding_id": item.get("static_finding_id"),
                         "vulnerability": vuln,
                         "cwe_id": vuln_taxonomy["cwe_id"],
                         "owasp_category": vuln_taxonomy["owasp_category"],
@@ -814,6 +976,11 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                         "detections": detections,
                         "evidence": evidence,
                         "inconclusive": inconclusive,
+                        "reply_verified": bool(raw_r.get("reply_verified")),
+                        "reply_url": raw_r.get("reply_url"),
+                        "reply_via_redirect": bool(raw_r.get("reply_via_redirect")),
+                        "reply_chain": raw_r.get("reply_chain", []),
+                        "reply_sha256": raw_r.get("reply_sha256"),
                         "screenshot_path": raw_r.get("screenshot_path"),
                         "video_path": raw_r.get("video_path"),
                         "error": raw_r.get("error"),

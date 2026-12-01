@@ -262,5 +262,73 @@ class TestRecommendations(unittest.TestCase):
             self.assertIn(cwe_id, REMEDIATIONS["en"])
 
 
+class TestNotTestedInTheReport(unittest.TestCase):
+    """E5: not-tested attempts are visible in both languages, with no linked
+    finding needed, and are never counted as confirmed or discarded."""
+
+    def _not_tested(self, **overrides):
+        base = _finding(
+            vulnerability="Injection",
+            classification="NOT_TESTED",
+            severity="LOW",
+            confidence="N/A",
+            target="http://x/page",
+            evidence="B7 never obtained a response for this payload",
+            source="Dynamic",
+        )
+        base.update(overrides)
+        return base
+
+    def test_english_report_shows_the_not_tested_attempt_with_its_label(self):
+        html = build_report_html(_run([_finding(), self._not_tested()]), lang="en")
+        self.assertIn("NOT TESTED", html)
+        self.assertIn(REPORT_STRINGS["en"]["not_tested_heading"], html)
+        self.assertIn("http://x/page", html)
+
+    def test_spanish_report_shows_the_not_tested_attempt_with_its_label(self):
+        html = build_report_html(_run([_finding(), self._not_tested()]), lang="es")
+        self.assertIn("NO PROBADO", html)
+        self.assertIn(REPORT_STRINGS["es"]["not_tested_heading"], html)
+
+    def test_not_tested_is_not_counted_as_confirmed_possible_discarded_or_evaluated(self):
+        results = [_finding(classification="POSSIBLE"), self._not_tested(), self._not_tested(target="http://x/two")]
+        html = build_report_html(_run(results), lang="en")
+        self.assertRegex(html, r'stat-tile">\s*<div class="stat-num">1<')  # evaluated: only the possible one
+        self.assertRegex(html, r'stat-tile confirmed"><div class="stat-num">0<')
+        self.assertRegex(html, r'stat-tile possible"><div class="stat-num">1<')
+        self.assertRegex(html, r'stat-tile discarded"><div class="stat-num">0<')
+        self.assertRegex(html, r'stat-tile not-tested"><div class="stat-num">2<')
+
+    def test_not_tested_is_not_listed_in_the_discarded_table(self):
+        results = [
+            _finding(
+                classification="CONFIRMED", severity="HIGH"
+            ),  # keeps the discarded one out of the full-card fallback
+            self._not_tested(),
+            _finding(classification="DESCARTED"),
+        ]
+        html = build_report_html(_run(results), lang="en")
+        discarded_part = html.split(REPORT_STRINGS["en"]["remaining_heading"], 1)[1].split("</table>", 1)[0]
+        self.assertNotIn("http://x/page", discarded_part)
+
+    def test_report_with_only_not_tested_attempts_still_renders(self):
+        html = build_report_html(_run([self._not_tested()]), lang="en")
+        self.assertIn("NOT TESTED", html)
+        self.assertNotIn(REPORT_STRINGS["en"]["no_findings"], html)
+
+    def test_not_tested_attempts_do_not_feed_recommendations_or_the_severity_bar(self):
+        html = build_report_html(_run([self._not_tested()]), lang="en")
+        self.assertNotIn("reco-group", html.split("</style>", 1)[1])
+
+    def test_old_runs_without_not_tested_entries_render_without_the_new_section(self):
+        html = build_report_html(_run([_finding()]), lang="en")
+        self.assertNotIn(REPORT_STRINGS["en"]["not_tested_heading"], html)
+        self.assertNotIn("stat-tile not-tested", html.split("</style>", 1)[1])
+
+    def test_report_no_longer_claims_an_llm_judge_grounds_the_matching(self):
+        for lang in ("en", "es"):
+            self.assertNotIn("judge", REPORT_STRINGS[lang]["appendix_lede"].lower())
+
+
 if __name__ == "__main__":
     unittest.main()
