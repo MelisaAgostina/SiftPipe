@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from blocks import pipeline, static_scanner
+from blocks.finding_ids import static_finding_id
 from blocks.targets import MATTERMOST, NAVIQ
 
 
@@ -153,6 +154,23 @@ class TestNotFoundPlaceholderIsFiltered(unittest.TestCase):
         findings = pipeline.pipeline_results["B3"]["findings"]
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["vulnerability"], "Injection")
+
+    def test_each_saved_finding_gets_a_stable_finding_id(self):
+        fake_response = [
+            {"vulnerability": "Injection", "category": "A05", "line": 42, "evidence": "e1", "confidence": "high"},
+            {"vulnerability": "Injection", "category": "A05", "line": 43, "evidence": "e2", "confidence": "high"},
+        ]
+        with patch.object(pipeline, "ask_llm", return_value=fake_response):
+            pipeline.run_static_analysis(pipeline.pipeline_results, MATTERMOST)
+
+        findings = pipeline.pipeline_results["B3"]["findings"]
+        ids = [f.get("finding_id") for f in findings]
+        self.assertTrue(all(i and i.startswith("sf-") for i in ids), ids)
+        self.assertEqual(len(set(ids)), 2)
+        for finding in findings:
+            self.assertEqual(finding["finding_id"], static_finding_id(finding))
+        saved = json.loads(Path("results/mattermost_B3_static.json").read_text(encoding="utf-8"))
+        self.assertEqual([f["finding_id"] for f in saved["findings"]], ids)
 
 
 class TestLlmFailureIsNotReportedAsACleanScan(unittest.TestCase):

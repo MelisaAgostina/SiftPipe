@@ -148,3 +148,55 @@ describe("CorrelationView", () => {
     expect(screen.getAllByText("DISCARDED").length).toBeGreaterThanOrEqual(2);
   });
 });
+
+describe("CorrelationView - not tested attempts", () => {
+  function renderWith(results: B9Entry[]) {
+    vi.mocked(useB8).mockReturnValue(loadedQuery({ findings: [] }) as never);
+    vi.mocked(useB9).mockReturnValue(
+      loadedQuery({ status: "complete", total_correlated: results.length, results }) as never,
+    );
+    render(<CorrelationView liveVisible={true} />);
+  }
+
+  it("lists a not-tested attempt even though no static finding is linked to it", () => {
+    renderWith([
+      b9Entry({
+        classification: "NOT_TESTED",
+        source: "Not tested",
+        severity: "LOW",
+        confidence: "N/A",
+        match_tier: "none",
+        matched_static_finding: null,
+        target: "http://x/page-that-failed",
+      }),
+    ]);
+    // The filter chip and the finding's own badge both read NOT TESTED.
+    expect(screen.getAllByText("NOT TESTED").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("does not count a not-tested attempt as confirmed or as a false positive, and counts it on its own", () => {
+    renderWith([
+      b9Entry({ classification: "CONFIRMED" }),
+      b9Entry({
+        classification: "NOT_TESTED",
+        source: "Not tested",
+        severity: "LOW",
+        confidence: "N/A",
+      }),
+      b9Entry({
+        classification: "NOT_TESTED",
+        source: "Not tested",
+        severity: "LOW",
+        confidence: "N/A",
+      }),
+    ]);
+    expect(screen.getByText("1/3")).toBeInTheDocument(); // confirmed / total
+    expect(screen.getByText("not tested")).toBeInTheDocument();
+    expect(screen.getByText("false positives")).toBeInTheDocument();
+  });
+
+  it("shows no not-tested stat for a run that has none", () => {
+    renderWith([b9Entry({ classification: "CONFIRMED" })]);
+    expect(screen.queryByText("not tested")).not.toBeInTheDocument();
+  });
+});

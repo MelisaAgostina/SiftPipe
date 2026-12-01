@@ -124,6 +124,7 @@ export const en: Strings = {
     statConfirmed: "confirmed",
     statFalsePositives: "false positives",
     statTotalAnalyzed: "total analyzed",
+    statNotTested: "not tested",
     hybridMatchNote: (matchTier) => `(both sources match — match_tier: ${matchTier})`,
     filterClassificationLabel: "Classification",
     filterSeverityLabel: "Severity",

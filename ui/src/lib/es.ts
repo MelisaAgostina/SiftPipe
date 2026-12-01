@@ -126,6 +126,7 @@ export const es: Strings = {
     b9AllFindingsTitle: "Todos los hallazgos correlacionados",
     statConfirmed: "confirmados",
     statFalsePositives: "falsos positivos",
+    statNotTested: "no probados",
     statTotalAnalyzed: "total analizados",
     hybridMatchNote: (matchTier) => `(ambas fuentes coinciden — match_tier: ${matchTier})`,
     filterClassificationLabel: "Clasificación",

@@ -139,7 +139,9 @@ export function mapB9Entry(e: B9Entry): UIFinding {
       ? "confirmada"
       : e.classification === "POSSIBLE"
         ? "posible"
-        : "descartada";
+        : e.classification === "NOT_TESTED"
+          ? "error" // its own tone: never shown like a ruled-out (discarded) finding
+          : "descartada";
   const { category: readableCategory, title } = splitVulnerability(e.vulnerability);
   const matched = e.matched_static_finding;
   const location = matched?.file
