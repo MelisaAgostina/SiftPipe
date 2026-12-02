@@ -1,7 +1,10 @@
+import json
 import os
 
 import requests
 from dotenv import load_dotenv
+
+from blocks.targets import idor_seed_path
 
 load_dotenv()
 
@@ -40,7 +43,36 @@ def _seed_data():
     return new_user, new_team, new_channel
 
 
+def _idor_env():
+    """
+    (email, username, password, channel_name) for account B / the private
+    IDOR-probe channel - or None if any of the four MM_IDOR_* vars is unset.
+
+    Deliberately read via plain os.getenv(), not _require_env() like every
+    var above: these four are optional. Requiring them unconditionally
+    would break ordinary seeding on every .env that predates this feature -
+    seed_mattermost() would fail entirely (account A/team/channel never
+    created either) over a part of the setup that has nothing to do with
+    them. This follows the same "no seed data means a no-op, not a crash"
+    rule the reading side already follows (idor_probe.load_idor_seed() /
+    run_idor_probe() treat a missing seed file as inconclusive, never an
+    error) - this is that rule's writing-side half.
+    """
+    email = os.getenv("MM_IDOR_B_EMAIL")
+    username = os.getenv("MM_IDOR_B_USERNAME")
+    password = os.getenv("MM_IDOR_B_PASSWORD")
+    channel = os.getenv("MM_IDOR_CHANNEL")
+    if not (email and username and password and channel):
+        return None
+    return email, username, password, channel
+
+
 MESSAGE = "¡Hola! Este es un mensaje semilla inyectado por el orquestador Python."
+
+# Fixed, distinctive marker posted into account A's private channel so B7's
+# live IDOR probe can tell "I'm reading A's private post" apart from any
+# other content a real deployment might already have in Mattermost.
+IDOR_PROBE_MARKER = "siftpipe-idor-probe-marker"
 
 
 def seed_mattermost():
@@ -85,6 +117,56 @@ def seed_mattermost():
     post_data = {"channel_id": channel_id, "message": MESSAGE}
     post_res = session.post(f"{BASE_URL}/posts", json=post_data, headers=headers)
     post_res.raise_for_status()
+
+    idor_env = _idor_env()
+    if idor_env is None:
+        print(
+            "[seed] Skipping the IDOR-probe setup (account B / private channel / marker post): "
+            "MM_IDOR_B_EMAIL / MM_IDOR_B_USERNAME / MM_IDOR_B_PASSWORD / MM_IDOR_CHANNEL are not all "
+            "set, so there's nothing for the probe to use - this is optional, not an error."
+        )
+        print("Seed script finished successfully. Environment ready for Playwright.")
+        return
+
+    email_b, username_b, password_b, idor_channel_name = idor_env
+    new_user_b = {
+        "email": email_b,
+        "username": username_b,
+        "password": password_b,
+        "first_name": "Usuario",
+        "last_name": "Prueba B",
+    }
+    new_idor_channel = {
+        "name": idor_channel_name,
+        "display_name": "Canal Privado IDOR",
+        "type": "P",  # P = Private - account B is deliberately never added here
+    }
+
+    print("8. Creando segunda cuenta (usuario B) para la prueba IDOR...")
+    user_b_res = session.post(f"{BASE_URL}/users", json=new_user_b, headers=headers)
+    user_b_res.raise_for_status()
+
+    print("9. Creando canal privado de A para la prueba IDOR...")
+    new_idor_channel["team_id"] = team_id
+    idor_channel_res = session.post(f"{BASE_URL}/channels", json=new_idor_channel, headers=headers)
+    idor_channel_res.raise_for_status()
+    idor_channel_id = idor_channel_res.json().get("id")
+
+    print("10. Vinculando únicamente al usuario A al canal privado...")
+    idor_channel_member_res = session.post(
+        f"{BASE_URL}/channels/{idor_channel_id}/members", json={"user_id": user_id}, headers=headers
+    )
+    idor_channel_member_res.raise_for_status()
+
+    print("11. Publicando el mensaje marcador en el canal privado...")
+    idor_post_data = {"channel_id": idor_channel_id, "message": IDOR_PROBE_MARKER}
+    idor_post_res = session.post(f"{BASE_URL}/posts", json=idor_post_data, headers=headers)
+    idor_post_res.raise_for_status()
+
+    seed_path = idor_seed_path("mattermost")
+    os.makedirs(os.path.dirname(seed_path), exist_ok=True)
+    with open(seed_path, "w", encoding="utf-8") as f:
+        json.dump({"user_id": user_id, "channel_id": idor_channel_id, "post_text": IDOR_PROBE_MARKER}, f)
 
     print("Seed script finished successfully. Environment ready for Playwright.")
 

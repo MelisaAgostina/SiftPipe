@@ -54,3 +54,7 @@ naviq-src/
 # as NAVIQ_SRC_PATH by the CI docker-smoke job — its own migrate-generated
 # DB is throwaway, not the fixture itself
 test-fixtures/naviq-stub/db.sqlite3
+# Session-local design/plan docs from superpowers skills — process
+# scratch, not permanent project documentation.
+docs/superpowers/
+.superpowers/

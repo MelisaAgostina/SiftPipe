@@ -9,6 +9,7 @@ from playwright.sync_api import sync_playwright
 
 from blocks.crawler import is_same_origin
 from blocks.human_review import drop_destructive
+from blocks.idor_probe import run_idor_probe
 from blocks.mattermost_auth import find_working_selector
 from blocks.targets import MATTERMOST, evidence_dir, result_path
 from blocks.taxonomy import infer_taxonomy
@@ -803,6 +804,32 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                         f"[B7] Warning: item {idx} is a string, not a dict. Skipping it. "
                         f"Check the format of {validated_payloads_path}."
                     )
+                    continue
+
+                if item.get("mechanism") == "idor_probe":
+                    total += 1
+                    idor_finding = run_idor_probe(item, target_profile, run_id)
+                    # Not setdefault(): run_idor_probe()'s failure-path returns
+                    # explicitly set "payload_id": None (missing/malformed seed,
+                    # missing post_text), and setdefault() only fills in a key
+                    # that's ABSENT, never one already present with value None -
+                    # so the fallback id would never actually apply in exactly
+                    # the cases it exists for, leaving the log line and the
+                    # saved evidence filename showing the literal text "None".
+                    if not idor_finding.get("payload_id"):
+                        idor_finding["payload_id"] = f"{idx}_idor"
+                    # Printed AFTER the fallback is applied, reading
+                    # idor_finding["payload_id"] itself (not the pre-resolution
+                    # f"{idx}_idor" local) - same pattern as anon_pid/pid/
+                    # link_pid elsewhere in this function: compute the id once,
+                    # then use that same value for both the log line and the
+                    # saved filename below, so they always agree.
+                    print(f"[B7] [{idor_finding['payload_id']}] IDOR probe {item.get('page_url')}")
+                    if idor_finding.get("anomaly_detected"):
+                        anomalies += 1
+                    findings.append(idor_finding)
+                    with open(f"{base}/dynamic/b7_{idor_finding['payload_id']}.json", "w", encoding="utf-8") as fh:
+                        json.dump(idor_finding, fh, indent=4)
                     continue
 
                 page_url = item.get("page_url") or item.get("action") or item.get("target") or ""

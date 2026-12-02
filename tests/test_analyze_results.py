@@ -494,5 +494,87 @@ class TestAnalyzeResults(unittest.TestCase):
         self.assertEqual(out["B8"]["findings"][0]["result"], "discarded")
 
 
+class TestAnalyzeResultsDeterministicResult(unittest.TestCase):
+    """
+    An IDOR-probe item carries a deterministic_result ("confirmed" or
+    "discarded") written by the live ID-swap check (B7's dynamic_injector),
+    not a judgment call the LLM needs to make. B8 must write that verdict
+    straight through and skip the LLM call entirely - no Anthropic spend
+    for a result that's already certain.
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def _idor_finding(self, deterministic_result, anomaly, inconclusive=False):
+        return {
+            "payload_id": "idor_userA123",
+            "endpoint": "/api/v4/x",
+            "payload": "GET ... as account B",
+            "vulnerability": "Broken_Access_Control",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "evidence": "evidence text",
+            "status_code": 403,
+            "anomaly_detected": anomaly,
+            "inconclusive": inconclusive,
+            "deterministic_result": deterministic_result,
+            "reply_verified": True,
+            "static_finding_id": "sf-1",
+        }
+
+    def test_deterministic_discarded_skips_the_llm_call(self):
+        pipeline_results = {"B7": {"findings": [self._idor_finding("discarded", anomaly=False)]}}
+
+        def fake_ask_llm(prompt):
+            raise AssertionError("LLM should not be called for a deterministic result")
+
+        out = analyze_results(pipeline_results, fake_ask_llm)
+        finding = out["B8"]["findings"][0]
+        self.assertEqual(finding["result"], "discarded")
+        self.assertEqual(finding["confidence"], "high")
+        self.assertEqual(finding["static_finding_id"], "sf-1")
+
+    def test_deterministic_confirmed_skips_the_llm_call(self):
+        pipeline_results = {"B7": {"findings": [self._idor_finding("confirmed", anomaly=True)]}}
+
+        def fake_ask_llm(prompt):
+            raise AssertionError("LLM should not be called for a deterministic result")
+
+        out = analyze_results(pipeline_results, fake_ask_llm)
+        self.assertEqual(out["B8"]["findings"][0]["result"], "confirmed")
+
+    def test_inconclusive_wins_over_a_stray_deterministic_result(self):
+        # inconclusive and deterministic_result together must never happen in
+        # practice (a network failure never also carries a certain verdict),
+        # but ordering must still hold if it does: inconclusive is checked
+        # first, so this never reaches the deterministic-result branch.
+        #
+        # deterministic_result is deliberately set to "confirmed" here (an
+        # invalid combination with inconclusive=True per the documented
+        # invariant - the two should never both indicate something at once)
+        # precisely so this test can tell the branches apart: with
+        # deterministic_result=None, the deterministic-result guard
+        # (`det_result in ("confirmed", "discarded")`) could never fire
+        # regardless of branch order, so the test would pass even if the
+        # branches were accidentally swapped. A concrete "confirmed" value
+        # means the deterministic branch WOULD produce "confirmed" if it ran
+        # first - so asserting "error" here actually proves inconclusive is
+        # checked first.
+        finding = self._idor_finding("confirmed", anomaly=False, inconclusive=True)
+        finding["status_code"] = None
+        finding["error"] = "idor_seed.json missing"
+        pipeline_results = {"B7": {"findings": [finding]}}
+
+        out = analyze_results(pipeline_results, lambda prompt: (_ for _ in ()).throw(AssertionError("no LLM call")))
+        self.assertEqual(out["B8"]["findings"][0]["result"], "error")
+
+
 if __name__ == "__main__":
     unittest.main()

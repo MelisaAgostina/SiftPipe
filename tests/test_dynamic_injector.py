@@ -1225,3 +1225,202 @@ class TestRedirectReplyChain(unittest.TestCase):
         result = self._attempt([post])
         self.assertFalse(result["reply_verified"])
         self.assertIsNone(result["status_code"])
+
+
+class TestRunPayloadsRoutesIdorProbeItems(unittest.TestCase):
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+        os.makedirs("results", exist_ok=True)
+        self.validated_path = "results/validated_payloads.json"
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def test_idor_probe_item_is_routed_to_run_idor_probe_not_the_form_loop(self):
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "mechanism": "idor_probe",
+                            "page_url": "/api/v4/x",
+                            "static_finding_id": "sf-1",
+                            "payloads": ["GET ..."],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        fake_result = {
+            "payload_id": "idor_userA123",
+            "target": "/api/v4/x",
+            "endpoint": "/api/v4/x",
+            "field_id": None,
+            "payload": "GET ...",
+            "static_finding_id": "sf-1",
+            "vulnerability": "Broken_Access_Control",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "status_code": 403,
+            "anomaly_detected": False,
+            "inconclusive": False,
+            "deterministic_result": "discarded",
+            "evidence": "not exposed",
+        }
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(FakePage({}))
+
+        # patch.object's third positional arg ("new") swaps in that exact
+        # object - a bare lambda there would make `mock_probe` the lambda
+        # itself, which has no assert_called_once(). Passing return_value=
+        # instead leaves `new` unset, so patch.object auto-creates a real
+        # MagicMock (preset to return fake_result) and hands that back.
+        with (
+            patch.object(di, "sync_playwright", fake_sync_playwright),
+            patch.object(di, "run_idor_probe", return_value=fake_result) as mock_probe,
+        ):
+            result = di.run_payloads(self.validated_path, {})
+
+        mock_probe.assert_called_once()
+        called_item, called_target_profile, called_run_id = mock_probe.call_args.args
+        self.assertEqual(called_item.get("mechanism"), "idor_probe")
+        self.assertEqual(called_item.get("page_url"), "/api/v4/x")
+        self.assertEqual(called_target_profile, di.MATTERMOST)
+        self.assertEqual(called_run_id, "adhoc")
+        self.assertIn(fake_result, result["findings"])
+        self.assertEqual(result["total_executed"], 1)
+        self.assertEqual(result["anomalies_found"], 0)
+
+    def test_idor_probe_item_with_anomaly_detected_is_counted(self):
+        # Same routing as above, but with the mocked run_idor_probe result's
+        # anomaly_detected flipped to True - confirms anomalies_found actually
+        # tracks the IDOR branch's own finding instead of always reading 0.
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "mechanism": "idor_probe",
+                            "page_url": "/api/v4/x",
+                            "static_finding_id": "sf-1",
+                            "payloads": ["GET ..."],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        fake_result = {
+            "payload_id": "idor_userA123",
+            "target": "/api/v4/x",
+            "endpoint": "/api/v4/x",
+            "field_id": None,
+            "payload": "GET ...",
+            "static_finding_id": "sf-1",
+            "vulnerability": "Broken_Access_Control",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "status_code": 200,
+            "anomaly_detected": True,
+            "inconclusive": False,
+            "deterministic_result": "confirmed",
+            "evidence": "exposed another user's data",
+        }
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(FakePage({}))
+
+        with (
+            patch.object(di, "sync_playwright", fake_sync_playwright),
+            patch.object(di, "run_idor_probe", return_value=fake_result),
+        ):
+            result = di.run_payloads(self.validated_path, {})
+
+        self.assertEqual(result["total_executed"], 1)
+        self.assertEqual(result["anomalies_found"], 1)
+        self.assertIn(fake_result, result["findings"])
+
+    def test_ordinary_form_field_items_are_unaffected_by_the_idor_branch(self):
+        # Regression: an item with no "mechanism" key must still go through
+        # the existing selector/auth-probe/payload-loop path unchanged.
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/town-square",
+                            "field_id": "post_textbox",
+                            "target": "post_textbox",
+                            "payloads": ["hello"],
+                        }
+                    ]
+                },
+                f,
+            )
+        page = FakePage({})
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(page)
+
+        with patch.object(di, "sync_playwright", fake_sync_playwright):
+            result = di.run_payloads(self.validated_path, {})
+
+        self.assertGreaterEqual(result["total_executed"], 1)
+        self.assertTrue(any(f.get("field_id") == "post_textbox" for f in result["findings"]))
+
+    def test_idor_probe_result_with_explicit_none_payload_id_gets_the_fallback_id(self):
+        # run_idor_probe()'s own failure-path returns explicitly set
+        # "payload_id": None (missing/malformed seed, missing post_text) -
+        # setdefault() only fills in a key that's ABSENT, never one already
+        # present with value None, so the old `idor_finding.setdefault(...)`
+        # fallback never actually fired in exactly the case it existed for.
+        # This pins the fix: the saved finding's payload_id, the log line,
+        # and the saved evidence filename must all use the fallback id.
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "mechanism": "idor_probe",
+                            "page_url": "/api/v4/x",
+                            "static_finding_id": "sf-1",
+                            "payloads": ["GET ..."],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        fake_result = {
+            "payload_id": None,
+            "target": "/api/v4/x",
+            "endpoint": "/api/v4/x",
+            "field_id": None,
+            "payload": "GET ...",
+            "static_finding_id": "sf-1",
+            "vulnerability": "Broken_Access_Control",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "status_code": None,
+            "anomaly_detected": False,
+            "inconclusive": True,
+            "deterministic_result": None,
+            "evidence": "idor_seed.json missing or malformed",
+        }
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(FakePage({}))
+
+        with (
+            patch.object(di, "sync_playwright", fake_sync_playwright),
+            patch.object(di, "run_idor_probe", return_value=fake_result),
+        ):
+            result = di.run_payloads(self.validated_path, {})
+
+        saved_finding = result["findings"][0]
+        self.assertEqual(saved_finding["payload_id"], "1_idor")

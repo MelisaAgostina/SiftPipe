@@ -129,6 +129,7 @@ def analyze_results(pipeline_results, ask_llm, target_profile=None):
     reused = 0
     skipped_no_anomaly = 0
     skipped_inconclusive = 0
+    skipped_deterministic = 0
     llm_calls = 0
 
     for item in findings:
@@ -175,6 +176,34 @@ def analyze_results(pipeline_results, ask_llm, target_profile=None):
             )
             skipped_inconclusive += 1
             print(f"[B8] [{pid}] {target} -> ERROR (B7 never reached target, no LLM call)")
+            continue
+
+        # ── A live, deterministic check (e.g. the IDOR ID-swap probe) already
+        # reached a certain verdict - there is no judgment call left for the
+        # LLM to make, so writing it straight through saves the Anthropic
+        # spend. Must run after the inconclusive check above: a deterministic
+        # check that never got a response carries inconclusive=True and
+        # deterministic_result=None together, so it's caught there first ──
+        det_result = item.get("deterministic_result")
+        if det_result in ("confirmed", "discarded"):
+            analyzed.append(
+                {
+                    "payload_id": pid,
+                    "target": target,
+                    "payload": payload,
+                    "result": det_result,
+                    "vulnerability": vuln,
+                    "cwe_id": cwe_id,
+                    "owasp_category": owasp_cat,
+                    "confidence": "high",
+                    "evidence": evidence,
+                    "screenshot_path": shot,
+                    "video_path": video,
+                    **_reply_fields(item),
+                }
+            )
+            skipped_deterministic += 1
+            print(f"[B8] [{pid}] {target} -> {det_result.upper()} (deterministic, no LLM call)")
             continue
 
         # ── Skip the LLM call entirely when B7's own heuristics found
@@ -296,7 +325,8 @@ Return ONLY a valid JSON object, no markdown, no extra text:
     print(
         f"B8 finalized. LLM calls: {llm_calls} | reused from previous run: {reused} | "
         f"skipped (no B7 anomaly): {skipped_no_anomaly} | "
-        f"skipped (B7 inconclusive): {skipped_inconclusive} | total: {len(analyzed)}"
+        f"skipped (B7 inconclusive): {skipped_inconclusive} | "
+        f"skipped (deterministic result): {skipped_deterministic} | total: {len(analyzed)}"
     )
     print(f"Results saved to {b8_output_path}\n")
 
