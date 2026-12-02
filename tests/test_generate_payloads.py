@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import blocks.generate_payloads as gp
+from blocks.targets import idor_seed_path
 
 
 class TestNormalizeText(unittest.TestCase):
@@ -493,6 +494,71 @@ class TestGeneratePayloads(unittest.TestCase):
         output = gp.generate_payloads(client=object())
 
         self.assertNotIn("filtered", output["payloads"][0])
+
+
+class TestGeneratePayloadsIncludesIdorProbe(unittest.TestCase):
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+        os.makedirs("results", exist_ok=True)
+        self.finding = {
+            "file": "server/channels/api4/post.go",
+            "line": 364,
+            "vulnerability": "IDOR",
+            "cwe_id": "CWE-639",
+        }
+        with open("results/mattermost_B3_static.json", "w", encoding="utf-8") as f:
+            json.dump({"findings": [self.finding]}, f)
+        with open("results/mattermost_attack_surface.json", "w", encoding="utf-8") as f:
+            json.dump({"forms": [], "inputs": [], "endpoints": ["http://x/home"]}, f)
+        self.idor_seed_path = idor_seed_path("mattermost")
+        os.makedirs(os.path.dirname(self.idor_seed_path), exist_ok=True)
+        with open(self.idor_seed_path, "w", encoding="utf-8") as f:
+            f.write('{"user_id": "userA123", "channel_id": "chanA456", "post_text": "marker"}')
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    @patch.object(gp, "ask_llm")
+    def test_idor_probe_group_is_appended_without_an_llm_call(self, mock_ask_llm):
+        from blocks.finding_ids import static_finding_id
+
+        mock_ask_llm.return_value = {"payloads": ["x"], "rationale": "r"}
+
+        output = gp.generate_payloads(client=object())
+
+        groups = output["payloads"]
+        idor_groups = [g for g in groups if g.get("mechanism") == "idor_probe"]
+        self.assertEqual(len(idor_groups), 1)
+        self.assertEqual(idor_groups[0]["static_finding_id"], static_finding_id(self.finding))
+
+        # This fixture has exactly one ordinary dynamic target (the endpoint
+        # http://x/home), so ask_llm must run once: once per ordinary target
+        # and never for the IDOR-probe item. A count of 2 would mean the
+        # probe went through the LLM.
+        self.assertEqual(mock_ask_llm.call_count, 1)
+        prompt = mock_ask_llm.call_args[0][0]
+        self.assertIn("http://x/home", prompt)
+        self.assertNotIn("chanA456", prompt)
+
+    @patch.object(gp, "ask_llm")
+    def test_no_idor_probe_group_when_seed_file_is_missing(self, mock_ask_llm):
+        # Without the IDOR seed file, build_idor_probe_group returns None,
+        # so generate_payloads must behave exactly as it did before the
+        # IDOR-probe change: ordinary groups only, no probe group.
+        Path(self.idor_seed_path).unlink()
+        mock_ask_llm.return_value = {"payloads": ["x"], "rationale": "r"}
+
+        output = gp.generate_payloads(client=object())
+
+        self.assertEqual(output["status"], "complete")
+        self.assertEqual(output["generated_targets"], 1)
+        self.assertFalse(any(g.get("mechanism") == "idor_probe" for g in output["payloads"]))
+        self.assertEqual(mock_ask_llm.call_count, 1)
+        saved = json.loads(Path("results/mattermost_B5_payloads.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, output)
 
 
 if __name__ == "__main__":

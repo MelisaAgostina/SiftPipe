@@ -4,6 +4,7 @@ import re
 
 from anthropic import Anthropic
 
+from blocks.idor_probe import build_idor_probe_group
 from blocks.llm import call_llm_json
 from blocks.payload_filter import filter_group
 from blocks.targets import MATTERMOST, result_path
@@ -400,6 +401,10 @@ def generate_payloads(client=None, target_profile=None):
                     target_taxonomy,
                 )
             )
+
+    idor_group = build_idor_probe_group(static_findings, target_profile)
+    if idor_group is not None:
+        payload_outputs.append(idor_group)
 
     output = {
         "status": "complete",
