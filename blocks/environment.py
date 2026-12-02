@@ -722,17 +722,21 @@ def naviq_fresh_reset(log_fn=print):
     6. Ensure the dev server itself is running (see ensure_naviq_server_running)
     7. Clear SiftPipe's own old results (shared with Mattermost's reset)
 
-    Known limitation, disclosed rather than silently skipped: in the
-    containerized stack (sidecar branch below), step 5 doesn't run at all -
-    docker/naviq/entrypoint.sh only mirrors steps 2-4, not this new one. The
-    IDOR probe's NaViQ half is only set up this way against a local,
-    non-containerized NaViQ dev server.
+    In the containerized stack (sidecar branch below), step 5 doesn't run as
+    this Python function - docker/naviq/entrypoint.sh has its own, separately
+    maintained equivalent of it (same optional-env-vars shape), run as part
+    of the same steps 2-4 the entrypoint already mirrors. See
+    docker-compose.yml's "naviq" service for the extra volume this needs
+    (idor_seed.json must land at the host's evidence/naviq/, the same path
+    blocks/targets.py::idor_seed_path("naviq") expects, not inside NaViQ's
+    own /app source tree).
     """
     log_fn("\n=== INITIATING NAVIQ FRESH RESET ===")
     if _sidecar_url():
         # The sidecar deletes db.sqlite3 and restarts the naviq container, whose own
-        # entrypoint (docker/naviq/entrypoint.sh) then migrates, seeds and recreates
-        # the test account - steps 2-4 above - before serving. It does not run step 5.
+        # entrypoint (docker/naviq/entrypoint.sh) then migrates, seeds, recreates the
+        # test account, and sets up the IDOR probe's account B - steps 2-5 above -
+        # before serving, via its own separately maintained shell/Python logic.
         log_fn("[env] Asking the sidecar to reset NaViQ (delete db, restart container)...")
         _sidecar_post("/naviq/reset")
         _wait_for_naviq_container(log_fn, NAVIQ_CONTAINER_READY_TIMEOUT)

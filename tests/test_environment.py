@@ -291,11 +291,12 @@ class TestNaviqFreshResetTargetsTheRightBackend(unittest.TestCase):
         clear.assert_called_once()
         delete_db.assert_not_called()
         create_account.assert_not_called()
-        # Known limitation, disclosed rather than silently skipped: the
-        # containerized stack's entrypoint.sh owns migrate/seed/account
+        # The containerized stack's entrypoint.sh owns migrate/seed/account
         # creation itself (naviq_create_test_account is skipped here for the
-        # same reason) and doesn't yet run this new step either - sidecar
-        # mode's IDOR probe setup isn't wired up this round.
+        # same reason) - it now has its own, separately maintained
+        # equivalent of naviq_create_idor_seed() too (docker/naviq/
+        # entrypoint.sh), so this Python function specifically still isn't
+        # the thing that runs it in sidecar mode.
         create_idor_seed.assert_not_called()
         run.assert_not_called()
         popen.assert_not_called()

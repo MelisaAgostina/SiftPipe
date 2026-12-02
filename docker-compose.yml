@@ -63,8 +63,18 @@ services:
     environment:
       - NAVIQ_USERNAME=${NAVIQ_USERNAME}
       - NAVIQ_PASSWORD=${NAVIQ_PASSWORD}
+      # Optional - see docker/naviq/entrypoint.sh. Empty ("${VAR}" with
+      # nothing set on the host) is read by entrypoint.sh's -n check the
+      # same as unset, so a deployment that predates this feature is
+      # unaffected either way.
+      - NAVIQ_IDOR_B_USERNAME=${NAVIQ_IDOR_B_USERNAME}
+      - NAVIQ_IDOR_B_PASSWORD=${NAVIQ_IDOR_B_PASSWORD}
     volumes:
       - ${NAVIQ_SRC_PATH}:/app
+      # Separate from the /app mount above: this is the host's evidence/naviq/
+      # folder (same one siftpipe-api reads via its own /app/evidence mount),
+      # not NaViQ's own source tree - see entrypoint.sh's idor_seed.json write.
+      - ${SIFTPIPE_REPO_ROOT}/evidence/naviq:/app/idor_evidence
     networks:
       - app-net
     depends_on:
@@ -85,7 +95,7 @@ services:
       - -c
       - |
         set -e
-        mkdir -p /repo/results /repo/evidence /repo/db_backups /repo/logs /repo/caddy_data /repo/caddy_config
+        mkdir -p /repo/results /repo/evidence /repo/evidence/naviq /repo/db_backups /repo/logs /repo/caddy_data /repo/caddy_config
         touch /repo/siftpipe_history.db
         chown -R 10001:10001 /repo/results /repo/evidence /repo/db_backups /repo/logs /repo/caddy_data /repo/caddy_config /repo/siftpipe_history.db /naviq-src
         # A Windows-made zip (B3's S3 relay) can extract directories without the execute bit,
