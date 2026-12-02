@@ -332,6 +332,39 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         self.assertEqual(by_id["1_1"]["static_finding_id"], "sf-abc123")
         self.assertIsNone(by_id["2_1"]["static_finding_id"])
 
+    def test_an_approved_subset_runs_exactly_the_approved_payloads(self):
+        """Group 2 (E4/E7): the reviewer approved 3 of a field's 5 generated
+        payloads, so the saved group holds only those 3. B7 must run exactly
+        those - nothing is re-expanded to the original 5."""
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/town-square",
+                            "field_id": "post_textbox",
+                            "target": "post_textbox",
+                            "payloads": ["p1", "p3", "p4"],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        attempted = []
+        real_execute_one = di._execute_one
+
+        def spy(browser, storage_state, page_url, selector, payload, pid, *rest):
+            attempted.append(payload)
+            return real_execute_one(browser, storage_state, page_url, selector, payload, pid, *rest)
+
+        with patch.object(di, "_execute_one", spy):
+            result = self._run([None] * 4)  # auth-probe + 3 approved payloads
+
+        self.assertEqual(result["total_executed"], 4)
+        # The anonymous probe's own benign value, then exactly the 3 approved payloads.
+        self.assertEqual(attempted, ["siftpipe_probe", "p1", "p3", "p4"])
+
     def test_file_upload_target_is_skipped(self):
         # Leading None is the auth-probe response (timeout -> not vulnerable,
         # no finding) that now runs once per field before its payloads.

@@ -93,6 +93,9 @@ export type B4Raw = {
   errors: B4ErrorEntry[];
 };
 
+// Count and category only - the removed payload text is never stored or sent.
+export type PayloadFilterSummary = { count: number; categories: Record<string, number> };
+
 export type B5PayloadGroup = {
   target: string | null;
   target_desc: string | null;
@@ -105,6 +108,7 @@ export type B5PayloadGroup = {
   payloads: string[]; // can be empty on LLM error/unexpected type
   rationale: string;
   debug?: { error: string; response_text?: string; message?: string }; // only present on LLM failure
+  filtered?: PayloadFilterSummary; // payloads removed by the known-pattern safety filter; absent on older runs
 };
 export type B5Result = {
   status: "complete";
@@ -256,7 +260,9 @@ export type RunComparison = {
   severity_delta: SeverityDelta;
 };
 
-export type ValidateRequest = { approved_indices: number[]; comment?: string };
+// One entry per individually approved payload: its group and its position inside that group.
+export type ApprovedPayloadRef = { group: number; payload: number };
+export type ValidateRequest = { approved: ApprovedPayloadRef[]; comment?: string };
 export type ValidateResponse = { message: string };
 export type RunPipelineRequest = { mode: "fresh" | "restore" };
 export type RunResponse = { message: string };

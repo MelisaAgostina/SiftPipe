@@ -172,33 +172,42 @@ class TestApiRoutes(unittest.TestCase):
 
         self.assertEqual(data["B3_static"]["owner"], "active")
 
+    @staticmethod
+    def _approve(*pairs, comment=""):
+        """Builds a request approving individual payloads: (group, payload) pairs."""
+        return api.ValidatePayloadsRequest(
+            approved=[api.ApprovedPayload(group=g, payload=p) for g, p in pairs], comment=comment
+        )
+
+    def _write_b5(self, groups):
+        os.makedirs("results", exist_ok=True)
+        with open(f"results/{api.ACTIVE_TARGET.name}_B5_payloads.json", "w", encoding="utf-8") as f:
+            json.dump({"status": "complete", "payloads": groups}, f)
+
+    def _read_validated(self):
+        return json.loads(Path(f"results/{api.ACTIVE_TARGET.name}_validated_payloads.json").read_text(encoding="utf-8"))
+
     def test_validate_rejects_when_not_waiting_for_human(self):
         with self.assertRaises(HTTPException) as ctx:
-            api.validate_payloads(api.ValidatePayloadsRequest(approved_indices=[0]))
+            api.validate_payloads(self._approve((0, 0)))
         self.assertEqual(ctx.exception.status_code, 409)
 
     def test_validate_writes_validated_payloads_matching_b7_contract(self):
         api.pipeline_state["waiting_for_human"] = True
-        os.makedirs("results", exist_ok=True)
-        b5 = {
-            "status": "complete",
-            "payloads": [
+        self._write_b5(
+            [
                 {"target": "a", "page_url": "http://x/a", "field_id": "a", "payloads": ["p1"]},
                 {"target": "b", "page_url": "http://x/b", "field_id": "b", "payloads": ["p2"]},
                 {"target": "c", "page_url": "http://x/c", "field_id": "c", "payloads": ["p3"]},
-            ],
-        }
-        with open(f"results/{api.ACTIVE_TARGET.name}_B5_payloads.json", "w", encoding="utf-8") as f:
-            json.dump(b5, f)
+            ]
+        )
 
-        # Index 99 is out of range and must be silently dropped, not crash the request.
-        response = api.validate_payloads(api.ValidatePayloadsRequest(approved_indices=[0, 2, 99], comment="ok"))
+        # Group 99 / payload 99 are out of range and must be silently dropped, not crash the request.
+        response = api.validate_payloads(self._approve((0, 0), (2, 0), (99, 0), (1, 99), comment="ok"))
 
         self.assertIn("Validation received", response["message"])
 
-        saved = json.loads(
-            Path(f"results/{api.ACTIVE_TARGET.name}_validated_payloads.json").read_text(encoding="utf-8")
-        )
+        saved = self._read_validated()
         self.assertEqual(len(saved["payloads"]), 2)
         self.assertEqual({p["target"] for p in saved["payloads"]}, {"a", "c"})
         self.assertEqual(saved["comment"], "ok")
@@ -207,10 +216,58 @@ class TestApiRoutes(unittest.TestCase):
         self.assertEqual(len(FakeThread.started), 1)
         self.assertEqual(FakeThread.started[0], api._run_from_b7)
 
+    def test_approving_one_payload_does_not_approve_the_others_in_its_group(self):
+        api.pipeline_state["waiting_for_human"] = True
+        self._write_b5([{"target": "a", "field_id": "a", "payloads": ["p0", "p1", "p2", "p3", "p4"]}])
+
+        api.validate_payloads(self._approve((0, 1)))
+
+        saved = self._read_validated()
+        self.assertEqual(len(saved["payloads"]), 1)
+        self.assertEqual(saved["payloads"][0]["payloads"], ["p1"])
+        # The group's other metadata is carried over so B7 can still target the field.
+        self.assertEqual(saved["payloads"][0]["field_id"], "a")
+
+    def test_a_subset_of_a_group_keeps_original_order_and_ignores_duplicates(self):
+        api.pipeline_state["waiting_for_human"] = True
+        self._write_b5([{"target": "a", "payloads": ["p0", "p1", "p2", "p3", "p4"]}])
+
+        api.validate_payloads(self._approve((0, 3), (0, 0), (0, 3), (0, 4)))
+
+        self.assertEqual(self._read_validated()["payloads"][0]["payloads"], ["p0", "p3", "p4"])
+
+    def test_groups_with_nothing_approved_are_left_out(self):
+        api.pipeline_state["waiting_for_human"] = True
+        self._write_b5([{"target": "a", "payloads": ["a0", "a1"]}, {"target": "b", "payloads": ["b0", "b1"]}])
+
+        api.validate_payloads(self._approve((1, 0)))
+
+        saved = self._read_validated()
+        self.assertEqual([g["target"] for g in saved["payloads"]], ["b"])
+        self.assertEqual(saved["payloads"][0]["payloads"], ["b0"])
+        self.assertEqual(api.pipeline_results["B6"]["total_validated"], 1)
+
+    def test_the_old_group_level_request_is_rejected_not_treated_as_approve_whole_group(self):
+        from pydantic import ValidationError
+
+        with self.assertRaises(ValidationError):
+            api.ValidatePayloadsRequest(approved_indices=[0])
+
+    def test_a_destructive_payload_in_an_old_b5_file_is_dropped_even_if_approved(self):
+        """B5 files saved before the filter existed may still hold one."""
+        api.pipeline_state["waiting_for_human"] = True
+        self._write_b5([{"target": "a", "payloads": ["ok", "'; DROP TABLE users;--"]}])
+
+        api.validate_payloads(self._approve((0, 0), (0, 1)))
+
+        saved = self._read_validated()
+        self.assertEqual(saved["payloads"][0]["payloads"], ["ok"])
+        self.assertNotIn("DROP", json.dumps(saved))
+
     def test_validate_404_without_b5_output(self):
         api.pipeline_state["waiting_for_human"] = True
         with self.assertRaises(HTTPException) as ctx:
-            api.validate_payloads(api.ValidatePayloadsRequest(approved_indices=[0]))
+            api.validate_payloads(self._approve((0, 0)))
         self.assertEqual(ctx.exception.status_code, 404)
 
     def test_fresh_pipeline_recovers_when_naviq_server_check_raises(self):
