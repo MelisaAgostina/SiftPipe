@@ -2,13 +2,26 @@
 blocks/idor_probe.py
 
 Candidate generation and live execution for the IDOR (insecure direct object
-reference) probe. Turns one specific static finding (Mattermost's
-api4/post.go line 364) plus a seed of two accounts' data into a single
-reviewable test candidate (build_idor_probe_group, pure: no network, no
-Playwright, no LLM), and then actually runs that candidate against the live
-target (run_idor_probe): log in as account B, GET account A's unread-posts
-endpoint, and judge exposure on response content. Zero Anthropic API calls —
-this whole feature is a deterministic HTTP check, not an LLM judgment.
+reference) probe. Two targets share this module, each with its own finding
+matcher, candidate builder and live runner, dispatched on target_profile.name
+by the two public entry points (build_idor_probe_group, run_idor_probe) that
+B5/B7 already call generically:
+
+- Mattermost: one specific static finding (api4/post.go line 364) plus a
+  seed of two accounts' data (blocks/targets.py::idor_seed_path). Logs in as
+  account B via Mattermost's JSON login API (bearer token), GETs account A's
+  unread-posts endpoint.
+- NaViQ: one specific static finding (evaluation/utils.py line 246 -
+  get_api_result(), reached only via pregunta_siguiente(), which already
+  checks ownership before reaching it) plus a seed of one Evaluation id and
+  its marker title. Logs in as account B via NaViQ's Django/allauth HTML
+  login form (session cookie + CSRF token, not a token API), GETs account
+  A's evaluation via the question-and-options URL.
+
+Both builders are pure (no network, no Playwright, no LLM). Both runners
+judge exposure on response content, never on status code alone, and call
+the Anthropic API zero times - this whole feature is a deterministic HTTP
+check, not an LLM judgment.
 """
 
 import json
@@ -19,7 +32,7 @@ import requests
 
 from blocks.finding_ids import static_finding_id
 from blocks.payload_filter import filter_group
-from blocks.targets import MATTERMOST, idor_seed_path
+from blocks.targets import MATTERMOST, NAVIQ, idor_seed_path
 from blocks.taxonomy import infer_taxonomy
 
 MECHANISM = "idor_probe"
@@ -33,6 +46,16 @@ MECHANISM = "idor_probe"
 _TARGET_FILE_SUFFIX = "api4/post.go"
 _TARGET_LINE = 364
 _TARGET_CWE = "CWE-639"
+
+# get_api_result() itself has no ownership check - its one real caller
+# (pregunta_siguiente, evaluation/views.py:890) already enforces one via
+# get_evaluation_or_404() before ever reaching it. "evaluation/utils.py" (not
+# bare "utils.py") because NaViQ's tree has more than one utils.py
+# (navitools/utils.py included) that could coincidentally carry a finding at
+# line 246.
+_NAVIQ_TARGET_FILE_SUFFIX = "evaluation/utils.py"
+_NAVIQ_TARGET_LINE = 246
+_NAVIQ_TARGET_CWE = "CWE-639"
 
 
 def find_idor_probe_finding(static_findings):
@@ -89,6 +112,15 @@ def _usable_seed(seed):
 
 
 def build_idor_probe_group(static_findings, target_profile=None):
+    """Dispatches to the matching target's builder by target_profile.name -
+    B5 (generate_payloads.py) calls this one function for every target."""
+    target_profile = target_profile or MATTERMOST
+    if target_profile.name == NAVIQ.name:
+        return _build_naviq_idor_probe_group(static_findings, target_profile)
+    return _build_mattermost_idor_probe_group(static_findings, target_profile)
+
+
+def _build_mattermost_idor_probe_group(static_findings, target_profile=None):
     finding = find_idor_probe_finding(static_findings)
     if finding is None:
         return None
@@ -113,6 +145,71 @@ def build_idor_probe_group(static_findings, target_profile=None):
         "owasp_category": taxonomy["owasp_category"],
         "payloads": [f"GET {endpoint} as the second seeded account, substituting the first account's user_id"],
         "rationale": "Checks whether a second account can read another user's unread-posts list.",
+    }
+    return filter_group(group)
+
+
+def find_naviq_idor_probe_finding(static_findings):
+    for finding in static_findings or []:
+        if not isinstance(finding, dict):
+            continue
+        file = str(finding.get("file") or "").replace("\\", "/")
+        if not file.endswith(_NAVIQ_TARGET_FILE_SUFFIX):
+            continue
+        if str(finding.get("line")).strip() != str(_NAVIQ_TARGET_LINE):
+            continue
+        if infer_taxonomy(finding).get("cwe_id") != _NAVIQ_TARGET_CWE:
+            continue
+        return finding
+    return None
+
+
+def _usable_naviq_seed(seed):
+    """
+    True only if `seed` is shaped the way naviq_create_idor_seed()
+    (blocks/environment.py) promises on disk: a dict with a non-empty string
+    marker_title and an evaluation_id that is (or safely parses as) a
+    non-negative integer. Anything else - including a well-formed Mattermost
+    seed sitting at this same path - must be treated as "no usable seed",
+    never crash deep inside build_idor_probe_group()/run_idor_probe().
+    """
+    if not isinstance(seed, dict):
+        return False
+    if not isinstance(seed.get("marker_title"), str) or not seed.get("marker_title"):
+        return False
+    evaluation_id = seed.get("evaluation_id")
+    if isinstance(evaluation_id, bool):
+        return False
+    if isinstance(evaluation_id, int):
+        return True
+    return isinstance(evaluation_id, str) and evaluation_id.strip().isdigit()
+
+
+def _build_naviq_idor_probe_group(static_findings, target_profile=None):
+    finding = find_naviq_idor_probe_finding(static_findings)
+    if finding is None:
+        return None
+    target_profile = target_profile or NAVIQ
+    seed = load_idor_seed(target_profile)
+    if not _usable_naviq_seed(seed):
+        return None
+    evaluation_id = seed["evaluation_id"]
+
+    endpoint = f"/naviq/evaluation/{evaluation_id}/question/0/"
+    taxonomy = infer_taxonomy(finding)
+    group = {
+        "target": endpoint,
+        "target_desc": endpoint,
+        "page_url": endpoint,
+        "action": endpoint,
+        "field_id": None,
+        "field_name": None,
+        "mechanism": MECHANISM,
+        "static_finding_id": static_finding_id(finding),
+        "cwe_id": taxonomy["cwe_id"],
+        "owasp_category": taxonomy["owasp_category"],
+        "payloads": [f"GET {endpoint} as the second seeded account, substituting the first account's evaluation_id"],
+        "rationale": "Checks whether a second account can read another user's evaluation by its id.",
     }
     return filter_group(group)
 
@@ -165,7 +262,63 @@ def _same_origin_target_url(base_url, page_url):
     return url
 
 
+def _idor_result(
+    item,
+    cwe_id,
+    owasp_category,
+    payload_id,
+    status_code,
+    anomaly_detected,
+    inconclusive,
+    deterministic_result,
+    evidence,
+    error,
+    reply_verified=False,
+):
+    """Shared result shape for both targets' runners - same keys/semantics
+    either way, so B8 (analyze_results.py) never has to know which target an
+    idor_probe result came from."""
+    return {
+        "payload_id": payload_id,
+        "target": item.get("target") or item.get("page_url"),
+        "endpoint": item.get("page_url"),
+        "field_id": None,
+        "payload": item["payloads"][0] if item.get("payloads") else None,
+        "static_finding_id": item.get("static_finding_id"),
+        "vulnerability": "Broken_Access_Control",
+        "cwe_id": cwe_id,
+        "owasp_category": owasp_category,
+        "status_code": status_code,
+        "anomaly_detected": anomaly_detected,
+        "inconclusive": inconclusive,
+        "deterministic_result": deterministic_result,
+        "evidence": evidence,
+        "error": error,
+        # A direct GET reply really was verified (we judged real response
+        # content, not a guess) - set True only for branches that actually
+        # got a tested reply; every "couldn't even test it" branch leaves
+        # this at its False default.
+        "reply_verified": reply_verified,
+    }
+
+
+def _idor_fallback_taxonomy(item):
+    fallback_taxonomy = infer_taxonomy({"vulnerability": "Broken_Access_Control"})
+    cwe_id = item.get("cwe_id") or fallback_taxonomy["cwe_id"]
+    owasp_category = item.get("owasp_category") or fallback_taxonomy["owasp_category"]
+    return cwe_id, owasp_category
+
+
 def run_idor_probe(item, target_profile=None, run_id=None):
+    """Dispatches to the matching target's live runner by target_profile.name
+    - B7 (dynamic_injector.py) calls this one function for every target."""
+    target_profile = target_profile or MATTERMOST
+    if target_profile.name == NAVIQ.name:
+        return _run_naviq_idor_probe(item, target_profile, run_id)
+    return _run_mattermost_idor_probe(item, target_profile, run_id)
+
+
+def _run_mattermost_idor_probe(item, target_profile=None, run_id=None):
     """
     Live half of the IDOR probe: logs in as the seeded "account B" and issues
     a single read-only GET against account A's unread-posts endpoint (the
@@ -180,10 +333,7 @@ def run_idor_probe(item, target_profile=None, run_id=None):
     """
     target_profile = target_profile or MATTERMOST
     seed = load_idor_seed(target_profile)
-
-    fallback_taxonomy = infer_taxonomy({"vulnerability": "Broken_Access_Control"})
-    cwe_id = item.get("cwe_id") or fallback_taxonomy["cwe_id"]
-    owasp_category = item.get("owasp_category") or fallback_taxonomy["owasp_category"]
+    cwe_id, owasp_category = _idor_fallback_taxonomy(item)
 
     def _result(
         payload_id,
@@ -195,28 +345,19 @@ def run_idor_probe(item, target_profile=None, run_id=None):
         error,
         reply_verified=False,
     ):
-        return {
-            "payload_id": payload_id,
-            "target": item.get("target") or item.get("page_url"),
-            "endpoint": item.get("page_url"),
-            "field_id": None,
-            "payload": item["payloads"][0] if item.get("payloads") else None,
-            "static_finding_id": item.get("static_finding_id"),
-            "vulnerability": "Broken_Access_Control",
-            "cwe_id": cwe_id,
-            "owasp_category": owasp_category,
-            "status_code": status_code,
-            "anomaly_detected": anomaly_detected,
-            "inconclusive": inconclusive,
-            "deterministic_result": deterministic_result,
-            "evidence": evidence,
-            "error": error,
-            # A direct GET reply really was verified (we judged real response
-            # content, not a guess) - set True only for the two branches below
-            # that actually got a tested reply; every "couldn't even test it"
-            # branch above/below leaves this at its False default.
-            "reply_verified": reply_verified,
-        }
+        return _idor_result(
+            item,
+            cwe_id,
+            owasp_category,
+            payload_id,
+            status_code,
+            anomaly_detected,
+            inconclusive,
+            deterministic_result,
+            evidence,
+            error,
+            reply_verified,
+        )
 
     # Covers both "no seed file at all" and "seed file exists but isn't
     # usable" (wrong shape, missing/blank keys) with one check - a seed this
@@ -311,6 +452,183 @@ def run_idor_probe(item, target_profile=None, run_id=None):
     # request" (that's specifically 403) and it isn't exposure (that's
     # specifically 200 with the marker), so it must not be reported as a
     # confident "discarded".
+    return _result(
+        payload_id=payload_id,
+        status_code=status,
+        anomaly_detected=False,
+        inconclusive=True,
+        deterministic_result=None,
+        evidence=f"Account B's GET returned HTTP {status}, which is not evidence either way for this finding",
+        error=f"unexpected status code {status}",
+    )
+
+
+def _naviq_login(base_url, login_path, username, password):
+    """
+    Logs in as the given NaViQ account and returns an authenticated
+    requests.Session, or None if login didn't actually succeed. Unlike
+    Mattermost's JSON token API, NaViQ (Django + allauth) only has an HTML
+    login form: a GET for the CSRF cookie, then a POST of that token plus
+    credentials, with the session's auth tracked via cookies rather than a
+    bearer token.
+
+    "Succeeded" is judged by the sessionid cookie actually being set after
+    the POST, not by the POST's status code - a failed login (wrong
+    password) still gets a 200 that just re-renders the same form.
+    """
+    session = requests.Session()
+    login_url = f"{base_url}{login_path}"
+    get_response = session.get(login_url, timeout=10)
+    get_response.raise_for_status()
+    csrf_token = session.cookies.get("csrftoken")
+    if not csrf_token:
+        return None
+    post_response = session.post(
+        login_url,
+        data={"login": username, "password": password, "csrfmiddlewaretoken": csrf_token},
+        headers={"Referer": login_url},
+        timeout=10,
+    )
+    post_response.raise_for_status()
+    if not session.cookies.get("sessionid"):
+        return None
+    return session
+
+
+def _run_naviq_idor_probe(item, target_profile=None, run_id=None):
+    """
+    NaViQ's live half of the IDOR probe: logs in as the seeded "account B"
+    (an ordinary, unprivileged NaViQ account) and issues a single read-only
+    GET against account A's evaluation via the question-and-options URL
+    (the one build_idor_probe_group already built from the seed), then
+    judges exposure on response content - never on status code alone. Calls
+    the Anthropic API zero times; this is a deterministic HTTP check.
+
+    NaViQ's deny signal is a 404 (get_evaluation_or_404() raises Http404
+    when the evaluation doesn't belong to the requesting user), not
+    Mattermost's 403 - everything else about the three-way judgment
+    (content match / explicit deny / inconclusive) is the same shape.
+    """
+    target_profile = target_profile or NAVIQ
+    seed = load_idor_seed(target_profile)
+    cwe_id, owasp_category = _idor_fallback_taxonomy(item)
+
+    def _result(
+        payload_id,
+        status_code,
+        anomaly_detected,
+        inconclusive,
+        deterministic_result,
+        evidence,
+        error,
+        reply_verified=False,
+    ):
+        return _idor_result(
+            item,
+            cwe_id,
+            owasp_category,
+            payload_id,
+            status_code,
+            anomaly_detected,
+            inconclusive,
+            deterministic_result,
+            evidence,
+            error,
+            reply_verified,
+        )
+
+    if not _usable_naviq_seed(seed):
+        return _result(
+            payload_id=None,
+            status_code=None,
+            anomaly_detected=False,
+            inconclusive=True,
+            deterministic_result=None,
+            evidence="Setup hasn't run for this target, or idor_seed.json isn't shaped as expected",
+            error="idor_seed.json missing or malformed",
+        )
+
+    payload_id = f"idor_naviq_{seed['evaluation_id']}"
+
+    target_url = _same_origin_target_url(target_profile.base_url, item.get("page_url"))
+    if target_url is None:
+        return _result(
+            payload_id=payload_id,
+            status_code=None,
+            anomaly_detected=False,
+            inconclusive=True,
+            deterministic_result=None,
+            evidence="page_url failed a same-origin safety check - the live check was not run",
+            error="page_url failed same-origin safety check",
+        )
+
+    try:
+        session = _naviq_login(
+            target_profile.base_url,
+            target_profile.login_path,
+            os.getenv("NAVIQ_IDOR_B_USERNAME"),
+            os.getenv("NAVIQ_IDOR_B_PASSWORD"),
+        )
+        if session is None:
+            raise requests.RequestException("login as account B did not return an authenticated session")
+        # allow_redirects=False: a login-required redirect (account B's
+        # session somehow isn't authenticated after all) must not be
+        # silently followed into some unrelated page's 200 - that would risk
+        # misreading a broken login as "discarded" (no marker text) instead
+        # of the inconclusive it actually is.
+        response = session.get(target_url, timeout=10, allow_redirects=False)
+    except requests.RequestException as e:
+        return _result(
+            payload_id=payload_id,
+            status_code=None,
+            anomaly_detected=False,
+            inconclusive=True,
+            deterministic_result=None,
+            evidence="Could not complete the live check - login or request to the target failed",
+            error=str(e),
+        )
+
+    status = response.status_code
+    if status == 200:
+        # The only status this probe treats as a real, judgeable reply on
+        # its own: content is what decides confirmed vs. discarded here,
+        # never the status code alone (E3).
+        exposed = seed["marker_title"] in response.text
+        return _result(
+            payload_id=payload_id,
+            status_code=status,
+            anomaly_detected=exposed,
+            inconclusive=False,
+            deterministic_result="confirmed" if exposed else "discarded",
+            evidence=(
+                "Account B's GET returned account A's seeded evaluation content"
+                if exposed
+                else "Account B's GET did not return account A's seeded evaluation content"
+            ),
+            error=None,
+            reply_verified=True,
+        )
+    if status == 404:
+        # A real, meaningful rejection: get_evaluation_or_404() scoped the
+        # lookup to its owner and found nothing for account B. This is the
+        # one non-200 status this probe can still judge with confidence.
+        return _result(
+            payload_id=payload_id,
+            status_code=status,
+            anomaly_detected=False,
+            inconclusive=False,
+            deterministic_result="discarded",
+            evidence="Account B's GET was rejected with a 404 - the evaluation lookup is scoped to its owner",
+            error=None,
+            reply_verified=True,
+        )
+
+    # Anything else (a login-required redirect, 401/403 for an unrelated
+    # reason, 429 rate limit, 5xx, or any other status) says nothing about
+    # whether the access control actually works - it isn't "the server
+    # correctly rejected the request" (that's specifically 404 here) and it
+    # isn't exposure (that's specifically 200 with the marker), so it must
+    # not be reported as a confident "discarded".
     return _result(
         payload_id=payload_id,
         status_code=status,

@@ -40,9 +40,17 @@ class TestNaviqResetPlanIsIdempotent(unittest.TestCase):
         seed_steps = [name for name, argv in plan if name in NAVIQ_SEED_COMMANDS]
         self.assertEqual(seed_steps, NAVIQ_SEED_COMMANDS)
 
-    def test_plan_creates_test_account_last(self):
+    def test_plan_creates_test_account_before_the_idor_seed(self):
+        # create_idor_seed needs account A (created by create_test_account)
+        # to already exist - the Evaluation it seeds is owned by that
+        # account.
         plan = naviq_reset_plan()
-        self.assertEqual(plan[-1][0], "create_test_account")
+        names = [name for name, _ in plan]
+        self.assertLess(names.index("create_test_account"), names.index("create_idor_seed"))
+
+    def test_plan_creates_the_idor_seed_last(self):
+        plan = naviq_reset_plan()
+        self.assertEqual(plan[-1][0], "create_idor_seed")
 
     def test_seed_steps_invoke_manage_py_with_the_right_venv(self):
         plan = naviq_reset_plan()
@@ -272,6 +280,7 @@ class TestNaviqFreshResetTargetsTheRightBackend(unittest.TestCase):
             patch.object(env, "clear_results_folder") as clear,
             patch.object(env, "naviq_delete_db") as delete_db,
             patch.object(env, "naviq_create_test_account") as create_account,
+            patch.object(env, "naviq_create_idor_seed") as create_idor_seed,
             patch.object(env.subprocess, "run") as run,
             patch.object(env.subprocess, "Popen") as popen,
         ):
@@ -282,6 +291,12 @@ class TestNaviqFreshResetTargetsTheRightBackend(unittest.TestCase):
         clear.assert_called_once()
         delete_db.assert_not_called()
         create_account.assert_not_called()
+        # Known limitation, disclosed rather than silently skipped: the
+        # containerized stack's entrypoint.sh owns migrate/seed/account
+        # creation itself (naviq_create_test_account is skipped here for the
+        # same reason) and doesn't yet run this new step either - sidecar
+        # mode's IDOR probe setup isn't wired up this round.
+        create_idor_seed.assert_not_called()
         run.assert_not_called()
         popen.assert_not_called()
 
@@ -291,6 +306,7 @@ class TestNaviqFreshResetTargetsTheRightBackend(unittest.TestCase):
             patch.object(env, "_sidecar_post") as post,
             patch.object(env, "naviq_delete_db") as delete_db,
             patch.object(env, "naviq_create_test_account") as create_account,
+            patch.object(env, "naviq_create_idor_seed") as create_idor_seed,
             patch.object(env, "ensure_naviq_server_running") as ensure,
             patch.object(env, "clear_results_folder"),
             patch.object(env.subprocess, "run") as run,
@@ -300,9 +316,81 @@ class TestNaviqFreshResetTargetsTheRightBackend(unittest.TestCase):
         post.assert_not_called()
         delete_db.assert_called_once()
         create_account.assert_called_once()
+        create_idor_seed.assert_called_once()
         ensure.assert_called_once()
         # migrate + the seven seed commands
         self.assertEqual(run.call_count, 1 + len(NAVIQ_SEED_COMMANDS))
+
+
+class TestNaviqCreateIdorSeed(unittest.TestCase):
+    """
+    blocks/environment.py::naviq_create_idor_seed() - NaViQ's equivalent of
+    seed.py's role for Mattermost (group 3), but via manage.py shell -c the
+    same way naviq_create_test_account() already does, since this is also
+    just two extra rows in the same local db.sqlite3.
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+        self._env_patch = patch.dict(
+            os.environ, {"NAVIQ_IDOR_B_USERNAME": "usuario_test_b", "NAVIQ_IDOR_B_PASSWORD": "change-me"}
+        )
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def _seed_path(self):
+        from blocks.targets import idor_seed_path
+
+        return idor_seed_path("naviq")
+
+    def test_skips_entirely_when_b_credentials_are_not_set(self):
+        # Explicitly popped, not just reverted via self._env_patch.stop():
+        # stop() only restores whatever os.environ held *before* setUp's
+        # patch started - which, now that .env.example carries real
+        # NAVIQ_IDOR_B_* placeholders (copied as-is into CI's own .env per
+        # .env.example's own header comment), is "set", not "absent". A
+        # nested patch.dict context manager snapshots and restores
+        # os.environ around the pop, independent of what either .env or
+        # setUp put there.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NAVIQ_IDOR_B_USERNAME", None)
+            os.environ.pop("NAVIQ_IDOR_B_PASSWORD", None)
+            with patch.object(env.subprocess, "run") as run:
+                env.naviq_create_idor_seed(log_fn=lambda *a: None)
+
+            run.assert_not_called()
+            self.assertFalse(os.path.exists(self._seed_path()))
+
+    def test_runs_manage_py_shell_and_writes_the_seed_file(self):
+        fake_result = MagicMock(stdout="OK: evaluation_id=42\n", stderr="")
+        with patch.object(env.subprocess, "run", return_value=fake_result) as run:
+            env.naviq_create_idor_seed(log_fn=lambda *a: None)
+
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:3], [env.NAVIQ_VENV_PYTHON, "manage.py", "shell"])
+        self.assertEqual(run.call_args.kwargs.get("cwd"), env.NAVIQ_DIR)
+
+        import json
+
+        with open(self._seed_path(), encoding="utf-8") as f:
+            seed = json.load(f)
+        self.assertEqual(seed["evaluation_id"], 42)
+        self.assertTrue(seed["marker_title"])
+
+    def test_raises_if_the_evaluation_id_cannot_be_read_back(self):
+        fake_result = MagicMock(stdout="something unexpected\n", stderr="")
+        with patch.object(env.subprocess, "run", return_value=fake_result):
+            with self.assertRaises(RuntimeError):
+                env.naviq_create_idor_seed(log_fn=lambda *a: None)
+
+        self.assertFalse(os.path.exists(self._seed_path()))
 
 
 class TestEnsureNaviqServerRunningInContainer(unittest.TestCase):
