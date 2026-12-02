@@ -9,6 +9,7 @@ import {
   useValidatePayloads,
 } from "@/lib/queries";
 import type { ApiError } from "@/lib/api";
+import type { ApprovedPayloadRef, B5PayloadGroup } from "@/lib/types";
 import { useLang } from "@/hooks/use-lang";
 import type { Strings } from "@/lib/strings";
 import { Button } from "@/components/ui/button";
@@ -25,23 +26,37 @@ export function PayloadReviewView({ onValidated }: { onValidated: () => void }) 
   const validatedQuery = useValidatedPayloads();
   const validateMutation = useValidatePayloads();
 
-  const [selected, setSelected] = useState<Set<number>>(new Set());
+  // Individually selected payloads, keyed "group:payload" (positions in the B5 file).
+  const [selected, setSelected] = useState<Set<string>>(new Set());
   const [comment, setComment] = useState("");
 
   const waiting = status?.waiting_for_human ?? false;
 
-  const toggle = (idx: number) => {
+  const toggle = (key: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(idx)) next.delete(idx);
-      else next.add(idx);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  // Group checkbox = shortcut for "all payloads of this group": clears the group
+  // if every one is already selected, otherwise selects them all. The request
+  // still lists each payload individually.
+  const toggleGroup = (groupIndex: number, size: number) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const keys = Array.from({ length: size }, (_, p) => payloadKey(groupIndex, p));
+      if (keys.every((k) => next.has(k))) keys.forEach((k) => next.delete(k));
+      else keys.forEach((k) => next.add(k));
       return next;
     });
   };
 
   const submit = () => {
     validateMutation.mutate(
-      { approved_indices: [...selected].sort((a, b) => a - b), comment },
+      { approved: toApprovedRefs(selected), comment },
       {
         onSuccess: () => {
           toast.success(t.payloadReviewView.validationSent);
@@ -75,10 +90,11 @@ export function PayloadReviewView({ onValidated }: { onValidated: () => void }) 
               payloads={b5.payloads}
               selected={selected}
               onToggle={toggle}
+              onToggleGroup={toggleGroup}
               onSelectAll={() =>
                 setSelected(
                   new Set(
-                    b5.payloads.map((_, i) => i).filter((i) => b5.payloads[i].payloads.length > 0),
+                    b5.payloads.flatMap((g, gi) => g.payloads.map((_, pi) => payloadKey(gi, pi))),
                   ),
                 )
               }
@@ -93,6 +109,17 @@ export function PayloadReviewView({ onValidated }: { onValidated: () => void }) 
       </QueryState>
     </div>
   );
+}
+
+const payloadKey = (group: number, payload: number) => `${group}:${payload}`;
+
+function toApprovedRefs(selected: Set<string>): ApprovedPayloadRef[] {
+  return [...selected]
+    .map((key) => {
+      const [group, payload] = key.split(":").map(Number);
+      return { group, payload };
+    })
+    .sort((a, b) => a.group - b.group || a.payload - b.payload);
 }
 
 function AlreadyPastB6({
@@ -147,6 +174,7 @@ function InteractiveReview({
   payloads,
   selected,
   onToggle,
+  onToggleGroup,
   onSelectAll,
   onSelectNone,
   comment,
@@ -154,18 +182,10 @@ function InteractiveReview({
   onSubmit,
   submitting,
 }: {
-  payloads: {
-    target: string | null;
-    target_desc: string | null;
-    rationale: string;
-    payloads: string[];
-    owasp_category: string | null;
-    cwe_id: string | null;
-    page_url: string | null;
-    field_name: string | null;
-  }[];
-  selected: Set<number>;
-  onToggle: (i: number) => void;
+  payloads: B5PayloadGroup[];
+  selected: Set<string>;
+  onToggle: (key: string) => void;
+  onToggleGroup: (groupIndex: number, size: number) => void;
   onSelectAll: () => void;
   onSelectNone: () => void;
   comment: string;
@@ -176,15 +196,45 @@ function InteractiveReview({
   const { t } = useLang();
   const { data: activeTarget } = useActiveTarget();
   const selectableCount = useMemo(
-    () => payloads.filter((g) => g.payloads.length > 0).length,
+    () => payloads.reduce((n, g) => n + g.payloads.length, 0),
     [payloads],
   );
+  // Removed-by-filter totals across all groups: counts and categories only.
+  const removed = useMemo(() => {
+    const categories: Record<string, number> = {};
+    let count = 0;
+    for (const g of payloads) {
+      if (!g.filtered) continue;
+      count += g.filtered.count;
+      for (const [cat, n] of Object.entries(g.filtered.categories)) {
+        categories[cat] = (categories[cat] ?? 0) + n;
+      }
+    }
+    return { count, categories };
+  }, [payloads]);
 
   return (
     <div className="space-y-4">
       <Callout>
         {t.payloadReviewView.pausedForReview(activeTarget?.display_name ?? t.common.theTarget)}
       </Callout>
+
+      {removed.count > 0 && (
+        <div
+          role="note"
+          className="rounded border border-border bg-muted/40 px-3 py-2 text-xs text-foreground"
+        >
+          <p>
+            {t.payloadReviewView.filterNotice(
+              removed.count,
+              Object.entries(removed.categories)
+                .map(([cat, n]) => `${t.payloadReviewView.filterCategories[cat] ?? cat}: ${n}`)
+                .join(", "),
+            )}
+          </p>
+          <p className="mt-1 text-muted-foreground">{t.payloadReviewView.filterNoticeLimit}</p>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs text-muted-foreground">
@@ -215,19 +265,28 @@ function InteractiveReview({
       <div className="grid gap-3">
         {payloads.map((g, i) => {
           const disabled = g.payloads.length === 0;
+          const groupTitle = g.target_desc ?? g.target ?? t.common.unknownTarget;
+          const selectedInGroup = g.payloads.filter((_, j) =>
+            selected.has(payloadKey(i, j)),
+          ).length;
+          const groupState: boolean | "indeterminate" =
+            selectedInGroup === 0
+              ? false
+              : selectedInGroup === g.payloads.length
+                ? true
+                : "indeterminate";
           return (
             <Card key={i} className={disabled ? "opacity-60" : undefined}>
               <CardHeader className="flex flex-row items-start gap-3 space-y-0">
                 <Checkbox
-                  checked={selected.has(i)}
-                  onCheckedChange={() => onToggle(i)}
+                  checked={groupState}
+                  onCheckedChange={() => onToggleGroup(i, g.payloads.length)}
                   disabled={disabled || submitting}
+                  aria-label={t.payloadReviewView.selectGroupLabel(groupTitle)}
                   className="mt-1"
                 />
                 <div className="min-w-0 flex-1">
-                  <CardTitle className="text-sm">
-                    {g.target_desc ?? g.target ?? t.common.unknownTarget}
-                  </CardTitle>
+                  <CardTitle className="text-sm">{groupTitle}</CardTitle>
                   <CardDescription>
                     {[g.owasp_category, g.cwe_id, g.field_name, g.page_url]
                       .filter(Boolean)
@@ -237,16 +296,32 @@ function InteractiveReview({
               </CardHeader>
               <CardContent className="space-y-2 pt-0">
                 <p className="text-xs text-muted-foreground">{g.rationale}</p>
+                {g.filtered && (
+                  <p className="text-xs text-muted-foreground">
+                    {t.payloadReviewView.groupRemovedChip(g.filtered.count)}
+                  </p>
+                )}
                 <div className="flex flex-wrap gap-2">
                   {g.payloads.length === 0 ? (
                     <span className="text-xs italic text-muted-foreground">
-                      {t.payloadReviewView.noPayloadsGenerationFailed}
+                      {g.filtered
+                        ? t.payloadReviewView.allRemovedByFilter
+                        : t.payloadReviewView.noPayloadsGenerationFailed}
                     </span>
                   ) : (
                     g.payloads.map((p, j) => (
-                      <code key={j} className="rounded bg-muted px-2 py-1 text-xs">
-                        {p}
-                      </code>
+                      <label
+                        key={j}
+                        className="flex cursor-pointer items-center gap-2 rounded bg-muted px-2 py-1"
+                      >
+                        <Checkbox
+                          checked={selected.has(payloadKey(i, j))}
+                          onCheckedChange={() => onToggle(payloadKey(i, j))}
+                          disabled={submitting}
+                          aria-label={p}
+                        />
+                        <code className="text-xs">{p}</code>
+                      </label>
                     ))
                   )}
                 </div>

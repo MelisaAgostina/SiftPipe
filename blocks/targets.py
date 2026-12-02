@@ -322,6 +322,26 @@ def evidence_dir(target_name: str, run_id) -> str:
     return f"evidence/{target_name}/{run_id}"
 
 
+def idor_seed_path(target_name: str) -> str:
+    """
+    Path to the IDOR probe's seed data for one target, e.g.
+    idor_seed_path("mattermost") -> "evidence/mattermost/idor_seed.json".
+
+    Deliberately NOT under results/, for the same reason evidence_dir()
+    above is: environment.py's fresh_reset() calls run_seed_script() (which
+    writes this file via seed.py) immediately followed by
+    clear_results_folder() (which wipes results/ wholesale on every Fresh
+    Reset) — a seed file placed under results/ would be deleted the instant
+    it was written, on every single fresh-mode run, with no error and no
+    log line, and B5 would never generate the IDOR-probe candidate. Unlike
+    evidence_dir()/discovery_evidence_dir(), this is NOT namespaced by
+    run_id: the IDOR probe's seed data is set up once per target by
+    seed.py and read by every later run of that target, not scoped to a
+    single run the way screenshots/videos are.
+    """
+    return f"evidence/{target_name}/idor_seed.json"
+
+
 def discovery_evidence_dir(target_name: str, run_id) -> str:
     """
     Per-run, per-target subdirectory of evidence_dir() for B4's discovery

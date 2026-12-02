@@ -45,6 +45,59 @@ def _is_llm_result_usable(entry, target, payload):
     return entry.get("result") in ("confirmed", "possible", "discarded")
 
 
+def _same_reply(prev_entry, item):
+    """True only when the saved verdict and this run's B7 finding carry the
+    same, non-empty reply fingerprint, i.e. the verdict was made on exactly
+    this reply. A verdict from before fingerprints existed, or from a different
+    reply, is not evidence about this attempt and must be re-judged."""
+    fingerprint = item.get("reply_sha256")
+    return bool(fingerprint) and prev_entry.get("reply_sha256") == fingerprint
+
+
+def _reply_fields(item):
+    """Which reply a B8 entry is about, always copied from B7's own record
+    (never from the model's answer) so a later run can tell if it's reusable."""
+    return {
+        "reply_verified": bool(item.get("reply_verified")),
+        "reply_sha256": item.get("reply_sha256"),
+        # Which static finding this attempt tested. Also only ever from B7's
+        # record: a link the model wrote into its answer is overwritten.
+        "static_finding_id": item.get("static_finding_id"),
+    }
+
+
+VALID_RESULTS = ("confirmed", "possible", "discarded")
+
+
+def _valid_result(value):
+    """The AI's verdict if it is one of the three real ones, else None.
+    Anything else (missing, "error", a made-up word, a non-string) is not a
+    verdict and must never be treated as "discarded"."""
+    if isinstance(value, str) and value.strip().lower() in VALID_RESULTS:
+        return value.strip().lower()
+    return None
+
+
+def _not_tested_entry(item, target, payload, vuln, reason):
+    """B8 entry for an attempt that could not be judged (result "error" =
+    "not tested"). Never "discarded": discarded means it WAS tested and found
+    clean, which is not what happened here."""
+    return {
+        "payload_id": item.get("payload_id", "?"),
+        "target": target,
+        "payload": payload,
+        "result": "error",
+        "vulnerability": vuln,
+        "cwe_id": item.get("cwe_id"),
+        "owasp_category": item.get("owasp_category"),
+        "confidence": "low",
+        "evidence": reason,
+        "screenshot_path": item.get("screenshot_path", ""),
+        "video_path": item.get("video_path", ""),
+        **_reply_fields(item),
+    }
+
+
 def analyze_results(pipeline_results, ask_llm, target_profile=None):
     target_profile = target_profile or MATTERMOST
     print("\nExecuting block B8: Intelligent analysis of dynamic results...")
@@ -76,6 +129,7 @@ def analyze_results(pipeline_results, ask_llm, target_profile=None):
     reused = 0
     skipped_no_anomaly = 0
     skipped_inconclusive = 0
+    skipped_deterministic = 0
     llm_calls = 0
 
     for item in findings:
@@ -96,8 +150,8 @@ def analyze_results(pipeline_results, ask_llm, target_profile=None):
         # ── Resume support: reuse a prior successful classification instead
         # of spending tokens on it again ──
         prev_entry = previous.get(pid)
-        if _is_llm_result_usable(prev_entry, target, payload):
-            analyzed.append(prev_entry)
+        if _is_llm_result_usable(prev_entry, target, payload) and _same_reply(prev_entry, item):
+            analyzed.append({**prev_entry, **_reply_fields(item)})
             reused += 1
             print(f"[B8] [{pid}] {target} -> reused from previous run ({prev_entry.get('result', '?').upper()})")
             continue
@@ -110,25 +164,46 @@ def analyze_results(pipeline_results, ask_llm, target_profile=None):
         # run silently reported "0 anomalies" instead of "N attempts never
         # reached the target" ──
         if inconclusive:
-            llm_result = {
-                "payload_id": pid,
-                "target": target,
-                "payload": payload,
-                "result": "error",
-                "vulnerability": vuln,
-                "cwe_id": cwe_id,
-                "owasp_category": owasp_cat,
-                "confidence": "low",
-                "evidence": (
-                    f"B7 never obtained a response for this payload — not evidence "
-                    f"of a clean result, retest before trusting it: {item.get('error') or 'unknown error'}"
-                ),
-                "screenshot_path": shot,
-                "video_path": video,
-            }
-            analyzed.append(llm_result)
+            analyzed.append(
+                _not_tested_entry(
+                    item,
+                    target,
+                    payload,
+                    vuln,
+                    f"B7 never obtained a response for this payload - not evidence "
+                    f"of a clean result, retest before trusting it: {item.get('error') or 'unknown error'}",
+                )
+            )
             skipped_inconclusive += 1
             print(f"[B8] [{pid}] {target} -> ERROR (B7 never reached target, no LLM call)")
+            continue
+
+        # ── A live, deterministic check (e.g. the IDOR ID-swap probe) already
+        # reached a certain verdict - there is no judgment call left for the
+        # LLM to make, so writing it straight through saves the Anthropic
+        # spend. Must run after the inconclusive check above: a deterministic
+        # check that never got a response carries inconclusive=True and
+        # deterministic_result=None together, so it's caught there first ──
+        det_result = item.get("deterministic_result")
+        if det_result in ("confirmed", "discarded"):
+            analyzed.append(
+                {
+                    "payload_id": pid,
+                    "target": target,
+                    "payload": payload,
+                    "result": det_result,
+                    "vulnerability": vuln,
+                    "cwe_id": cwe_id,
+                    "owasp_category": owasp_cat,
+                    "confidence": "high",
+                    "evidence": evidence,
+                    "screenshot_path": shot,
+                    "video_path": video,
+                    **_reply_fields(item),
+                }
+            )
+            skipped_deterministic += 1
+            print(f"[B8] [{pid}] {target} -> {det_result.upper()} (deterministic, no LLM call)")
             continue
 
         # ── Skip the LLM call entirely when B7's own heuristics found
@@ -146,6 +221,7 @@ def analyze_results(pipeline_results, ask_llm, target_profile=None):
                 "evidence": "No rule-based anomaly detected by B7; LLM call skipped.",
                 "screenshot_path": shot,
                 "video_path": video,
+                **_reply_fields(item),
             }
             analyzed.append(llm_result)
             skipped_no_anomaly += 1
@@ -190,6 +266,8 @@ Return ONLY a valid JSON object, no markdown, no extra text:
                 llm_result = json.loads(clean)
             else:
                 llm_result = raw_response
+            if not isinstance(llm_result, dict):
+                raise ValueError(f"AI answer was not a JSON object (got {type(llm_result).__name__})")
 
             # Ensure required keys exist
             llm_result.setdefault("payload_id", pid)
@@ -198,11 +276,31 @@ Return ONLY a valid JSON object, no markdown, no extra text:
             llm_result.setdefault("vulnerability", vuln)
             llm_result.setdefault("cwe_id", cwe_id)
             llm_result.setdefault("owasp_category", owasp_cat)
-            llm_result.setdefault("result", "discarded")
             llm_result.setdefault("confidence", "low")
             llm_result.setdefault("evidence", "No evidence provided by LLM")
             llm_result["screenshot_path"] = shot
             llm_result["video_path"] = video
+            llm_result.update(_reply_fields(item))
+
+            # A failed review, or an answer without a real verdict, is "not
+            # tested" - it must never become "discarded" (= tested, clean).
+            if is_llm_error(llm_result):
+                llm_result["result"] = "error"
+                llm_result["confidence"] = "low"
+                llm_result["evidence"] = (
+                    f"AI review failed ({llm_result.get('vulnerability')}): {llm_result.get('evidence')}"
+                )
+            else:
+                verdict = _valid_result(llm_result.get("result"))
+                if verdict is None:
+                    llm_result["evidence"] = (
+                        f"AI review gave no valid verdict (got {llm_result.get('result')!r}) - not tested: "
+                        f"{llm_result.get('evidence')}"
+                    )
+                    llm_result["result"] = "error"
+                    llm_result["confidence"] = "low"
+                else:
+                    llm_result["result"] = verdict
 
             analyzed.append(llm_result)
             print(
@@ -210,7 +308,10 @@ Return ONLY a valid JSON object, no markdown, no extra text:
             )
 
         except Exception as e:
-            print(f"[-] Error parsing response for {target}: {e}")
+            # The attempt must stay visible: dropping it hid a failed review
+            # as if the payload had never been run.
+            print(f"[-] Error reviewing {target}: {e}")
+            analyzed.append(_not_tested_entry(item, target, payload, vuln, f"AI review failed - not tested: {e}"))
 
     # 4. Save to B8_dynamic.json
     final_output = {"status": "complete", "total_analyzed": len(analyzed), "findings": analyzed}
@@ -224,7 +325,8 @@ Return ONLY a valid JSON object, no markdown, no extra text:
     print(
         f"B8 finalized. LLM calls: {llm_calls} | reused from previous run: {reused} | "
         f"skipped (no B7 anomaly): {skipped_no_anomaly} | "
-        f"skipped (B7 inconclusive): {skipped_inconclusive} | total: {len(analyzed)}"
+        f"skipped (B7 inconclusive): {skipped_inconclusive} | "
+        f"skipped (deterministic result): {skipped_deterministic} | total: {len(analyzed)}"
     )
     print(f"Results saved to {b8_output_path}\n")
 

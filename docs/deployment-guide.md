@@ -86,6 +86,26 @@ fetch structurally can't reach a different service's Compose-level
 variable, so this one has to land in the file itself, same as
 `mattermost/.env`'s `POSTGRES_PASSWORD`.
 
+**`NAVIQ_IDOR_B_USERNAME`/`NAVIQ_IDOR_B_PASSWORD` need the same `.env`
+treatment, for a stricter reason** - `docker-compose.yml`'s `naviq`
+service reads both via the same Compose-file interpolation as
+`NAVIQ_PASSWORD`, so an SSM-only parameter would never reach
+`docker/naviq/entrypoint.sh` at all. But `siftpipe-api`'s own
+`blocks/idor_probe.py` (the live probe itself, logging in as account B)
+also reads both directly via `os.getenv()` at runtime - so unlike
+`NAVIQ_PASSWORD`, which `siftpipe-api` never touches itself, these two
+genuinely need to reach *both* containers, and the one `.env` line
+(picked up by `naviq`'s Compose interpolation *and* by `siftpipe-api`'s
+`env_file:` mount) is what does that; an SSM parameter alone would satisfy
+`siftpipe-api` but still leave `naviq`'s entrypoint without it. Unlike the
+6 secrets above, these two are **optional** - leave them out of `.env`
+entirely and `entrypoint.sh` logs a skip line and moves on, same as a
+local box that predates this feature. `NAVIQ_IDOR_B_USERNAME` isn't
+secret (same treatment as `MM_IDOR_B_USERNAME`/`MM_SEED_USERNAME` above -
+only passwords get SSM parameters); `NAVIQ_IDOR_B_PASSWORD` protects a
+disposable, low-privilege test account rather than anything real, so
+`.env` being gitignored is enough - no SSM parameter needed for it.
+
 **`mattermost/.env` secrets are the one real gap** — Compose reads that file directly at `docker compose up` time, before any container (let alone `aws_secrets.py`'s Python) runs, so the in-process trick above can't reach it. `scripts/fetch-mattermost-secrets.sh` (new, mirrors the same one-parameter-per-key convention) patches it in place, right before `deploy.sh up`, called automatically from `ssm-deploy.sh`.
 
 Create:
@@ -323,7 +343,10 @@ Paste in the non-secret keys from `.env.example` (`MM_ADMIN_EMAIL`,
 `seed.py` creates the test user/team/channel from, and B4 logs in with the
 same `MM_USERNAME` (email) + `MM_PASSWORD` (SSM), so they must describe the
 account that actually exists; a wrong `MM_USERNAME` shows up as a B4 login
-timeout, not as an obvious "bad credentials" — plus
+timeout, not as an obvious "bad credentials" — also paste in
+`NAVIQ_IDOR_B_USERNAME` if you want the NaViQ IDOR probe active in
+production (optional — omit it and that probe's setup just logs a skip
+line, same as a local box that predates this feature) — plus
 these lines — **all of these vary per-deployment, re-check every time**,
 not just the first:
 
@@ -332,9 +355,16 @@ SIFTPIPE_SSM_PATH=/siftpipe/
 AWS_REGION=us-east-1
 AWS_DEFAULT_REGION=us-east-1
 NAVIQ_PASSWORD=<same value as the /siftpipe/NAVIQ_PASSWORD SSM parameter>
+NAVIQ_IDOR_B_PASSWORD=<your own choice - optional, enables the NaViQ IDOR probe>
 FRONTEND_ORIGIN=https://siftpipe.com
 SITE_ADDRESS=api.siftpipe.com
 ```
+
+(The Mattermost side of this same probe, `MM_IDOR_B_EMAIL`/
+`MM_IDOR_B_USERNAME`/`MM_IDOR_B_PASSWORD`/`MM_IDOR_CHANNEL`, isn't covered
+here - its setup runs host-side via `seed.py`, a different mechanism than
+`NAVIQ_IDOR_B_*`'s Compose-interpolation constraint above, not verified
+as part of this change.)
 
 `AWS_REGION`/`AWS_DEFAULT_REGION` stay `us-east-1` as long as everything
 else does too. `NAVIQ_PASSWORD` only changes if the SSM parameter's value

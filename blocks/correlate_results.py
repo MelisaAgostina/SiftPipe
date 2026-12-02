@@ -1,15 +1,13 @@
 import json
 import os
 
+from blocks.finding_ids import static_finding_id
 from blocks.scoring import compute_score, confidence_for_match
 from blocks.targets import MATTERMOST, result_path
-from blocks.taxonomy import cwe_info, infer_taxonomy
+from blocks.taxonomy import infer_taxonomy
 
-# Safety cap on LLM-judge calls per run, same rationale as B3's MAX_FILES:
-# protects the Anthropic API budget on a large correlation run. Ambiguous
-# pairs beyond the cap fall back to a weak "same OWASP category" match
-# instead of an unbounded number of new LLM calls.
-MAX_JUDGE_CALLS = 15
+# Most "related" static findings listed per dynamic result (informational only).
+MAX_RELATED = 5
 
 
 def _normalize_dynamic_findings(raw_b8):
@@ -25,8 +23,13 @@ def _normalize_dynamic_findings(raw_b8):
 
 
 def _normalize_result_label(value):
+    """Maps a B8 result to confirmed / possible / discarded, or "error".
+    "error" means the attempt could not be judged (failed or unreadable
+    reply, AI failure, anything unrecognised) and is shown as NOT TESTED.
+    It must never fall back to "discarded": that would mark a finding as a
+    false positive on the strength of a test that never really happened."""
     if not isinstance(value, str):
-        return "discarded"
+        return "error"
     normalized = value.strip().lower()
     mapping = {
         "confirmed": "confirmed",
@@ -37,7 +40,7 @@ def _normalize_result_label(value):
         "descartado": "discarded",
         "false positive": "discarded",
     }
-    return mapping.get(normalized, "discarded")
+    return mapping.get(normalized, "error")
 
 
 def _normalize_vuln_label(value):
@@ -47,88 +50,20 @@ def _normalize_vuln_label(value):
     return " ".join(value.strip().lower().replace("_", " ").split())
 
 
-def _legacy_text_match(b3, vuln_type):
-    """
-    Pre-taxonomy fallback: substring matching on free-text labels. Only
-    reached when neither side has a usable CWE or OWASP category — real
-    correlation should go through the taxonomy tiers instead.
-    """
-    b3_vuln = _normalize_vuln_label(b3.get("vulnerability", ""))
-    norm_vuln_type = _normalize_vuln_label(vuln_type)
-    b3_cat = str(b3.get("category", "")).strip()
-
-    same_family = (
-        b3_vuln
-        and norm_vuln_type
-        and (b3_vuln == norm_vuln_type or b3_vuln in norm_vuln_type or norm_vuln_type in b3_vuln)
-    )
-    return bool(same_family or (b3_cat and b3_cat.lower() in vuln_type.lower()))
-
-
-def _load_previous_judgments(path):
-    """Index prior LLM-judge verdicts by pair key so a re-run doesn't
-    re-spend tokens on a pair that was already judged (same rationale as
-    B8's _load_previous_analysis)."""
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return {}
-    return data.get("judgments", {}) if isinstance(data, dict) else {}
-
-
-def _cwe_line(cwe_id):
-    """'CWE-89 — <MITRE's own definition>' when known, else just the bare id
-    (or 'unknown' if there isn't one) — this tier is only reached when the
-    two sides' CWEs differ or are missing, so grounding whichever side does
-    have one with its real MITRE definition gives the judge something
-    concrete to reason against instead of just two free-text labels."""
-    if not cwe_id:
-        return "unknown"
-    info = cwe_info(cwe_id)
-    return f"{cwe_id} — {info['description']}" if info else cwe_id
-
-
-def _judge_prompt(b3, b8, static_cwe=None, dynamic_cwe=None):
-    return f"""You are a security analyst reconciling two independent scans of the same \
-application. Both flagged something in the same OWASP category, but their vulnerability \
-labels don't line up exactly. Decide whether they describe the SAME underlying vulnerability.
-
-STATIC FINDING (source code analysis):
-  Vulnerability: {b3.get("vulnerability")}
-  CWE: {_cwe_line(static_cwe)}
-  File: {b3.get("file")}
-  Evidence: {b3.get("evidence")}
-
-DYNAMIC FINDING (live exploitation attempt):
-  Vulnerability: {b8.get("vulnerability")}
-  CWE: {_cwe_line(dynamic_cwe)}
-  Target: {b8.get("target") or b8.get("endpoint")}
-  Payload: {b8.get("payload")}
-  Evidence: {b8.get("evidence")}
-
-Return ONLY this JSON, no markdown, no extra text:
-{{"same_vulnerability": true, "rationale": "<one sentence>"}}
-or
-{{"same_vulnerability": false, "rationale": "<one sentence>"}}
-"""
-
-
 def correlate_results(pipeline_results=None, ask_llm=None, target_profile=None):
     """
     Correlates B3 (static) and B8 (dynamic) findings.
 
-    Matching is tried in priority order, each a stronger signal than the last:
-      1. "cwe"   — exact CWE-ID match (both sides carry one and they're equal)
-      2. "judge" — same OWASP category but different/missing CWE; an LLM call
-                   decides if they're really the same issue (only when
-                   ask_llm is provided; reused across re-runs, capped at
-                   MAX_JUDGE_CALLS new calls per run)
-      3. "owasp" — same OWASP category, judge unavailable/inconclusive/not provided
-      4. "text"  — legacy substring matching, only when neither side has any
-                   usable taxonomy at all
+    A dynamic result changes a static finding only when it carries that
+    finding's exact id (`static_finding_id`, see blocks/finding_ids.py) - proof
+    of which code finding the attempt tested. A shared CWE, a shared OWASP
+    category, similar wording or an AI judgement never links anything: with
+    several findings of the same type those signals can't say which one was
+    tested. They are still listed on the result as `related_static_findings`,
+    for reading only; they change neither status, confidence nor score.
+    Linked results get match_tier "exact"; everything else "none".
+    `ask_llm` is accepted for compatibility with existing callers and is no
+    longer used (the paid AI-judge matching step was removed).
     Every correlated entry also gets a weighted composite "score" (see
     blocks/scoring.py) and a derived "severity", in addition to the existing
     CONFIRMED/POSSIBLE/DESCARTED classification.
@@ -163,99 +98,69 @@ def correlate_results(pipeline_results=None, ask_llm=None, target_profile=None):
             except FileNotFoundError:
                 b8_findings = []
 
-    judgments = _load_previous_judgments(result_path(target_profile.name, "B9_correlation.json"))
-    judge_calls_made = 0
-
-    # Computed once per static finding here, instead of find_match()
-    # recomputing infer_taxonomy(b3) on every inner-loop pass for every
-    # dynamic finding it checks against - O(dynamic findings x static
-    # findings) before this, now O(static findings) up front plus O(1) per
-    # comparison.
+    # Computed once per static finding, not once per dynamic finding checked.
     static_findings_with_taxonomy = [(b3, infer_taxonomy(b3)) for b3 in b3_findings]
+    static_ids = [static_finding_id(b3) for b3 in b3_findings]
 
-    def judge(b3, b8, pair_key, static_cwe=None, dynamic_cwe=None):
-        nonlocal judge_calls_made
+    def linked_indices(b8):
+        """Indices of the static finding(s) this attempt names by exact id."""
+        link_id = b8.get("static_finding_id")
+        if not link_id:
+            return []
+        return [i for i, fid in enumerate(static_ids) if fid == link_id]
 
-        cached = judgments.get(pair_key)
-        if cached is not None:
-            return cached.get("verdict")
-
-        if ask_llm is None or judge_calls_made >= MAX_JUDGE_CALLS:
-            return None
-
-        judge_calls_made += 1
-        try:
-            raw = ask_llm(_judge_prompt(b3, b8, static_cwe, dynamic_cwe))
-            same = raw.get("same_vulnerability") if isinstance(raw, dict) else None
-            if same is True:
-                verdict = "yes"
-            elif same is False:
-                verdict = "no"
-            else:
-                verdict = None
-            rationale = raw.get("rationale", "") if isinstance(raw, dict) else ""
-        except Exception as e:
-            verdict, rationale = None, f"judge call failed: {e}"
-
-        judgments[pair_key] = {"verdict": verdict, "rationale": rationale}
-        return verdict
-
-    def find_match(b8, dyn_taxonomy, vuln_type):
-        """Returns (matched_index|None, match_tier, judge_rationale|None)."""
-        # Tier 1: exact CWE match
-        if dyn_taxonomy["cwe_id"]:
-            for i, (_b3, stat_taxonomy) in enumerate(static_findings_with_taxonomy):
-                if stat_taxonomy["cwe_id"] and stat_taxonomy["cwe_id"] == dyn_taxonomy["cwe_id"]:
-                    return i, "cwe", None
-
-        # Tier 2/3: same OWASP category, different or missing CWE — ambiguous
-        if dyn_taxonomy["owasp_category"]:
+    def related_static(dyn_taxonomy):
+        """Static findings of the same type as this dynamic result - shown for
+        reference only, never used to link or to change a status."""
+        related = []
+        for basis, key in (("cwe", "cwe_id"), ("owasp", "owasp_category")):
+            if not dyn_taxonomy[key]:
+                continue
             for i, (b3, stat_taxonomy) in enumerate(static_findings_with_taxonomy):
-                if stat_taxonomy["owasp_category"] != dyn_taxonomy["owasp_category"]:
-                    continue
-                pair_key = f"{b8.get('payload_id', '?')}|{b3.get('file', '?')}|{i}"
-                verdict = judge(b3, b8, pair_key, stat_taxonomy["cwe_id"], dyn_taxonomy["cwe_id"])
-                if verdict == "yes":
-                    rationale = judgments.get(pair_key, {}).get("rationale", "")
-                    return i, "judge", rationale
-                if verdict == "no":
-                    continue
-                # verdict is None: no judge available/inconclusive/budget spent —
-                # a shared OWASP category is still meaningful signal on its own.
-                return i, "owasp", None
+                if stat_taxonomy[key] == dyn_taxonomy[key]:
+                    related.append(
+                        {
+                            "finding_id": static_ids[i],
+                            "file": b3.get("file"),
+                            "line": b3.get("line"),
+                            "vulnerability": b3.get("vulnerability"),
+                            "basis": basis,
+                        }
+                    )
+            if related:  # the stronger basis (same CWE) wins; OWASP only as a fallback
+                break
+        return related[:MAX_RELATED]
 
-        # Tier 4: legacy free-text fallback for findings with no taxonomy at all
-        for i, b3 in enumerate(b3_findings):
-            if _legacy_text_match(b3, vuln_type):
-                return i, "text", None
+    def _explain_not_tested(linked_b3, related):
+        text = "This attempt could not be tested (it failed, or its reply could not be read or judged), so it says nothing about the code."
+        if linked_b3 is not None:
+            where = f"{linked_b3.get('file', 'unknown file')}:{linked_b3.get('line', '?')}"
+            text += f" It was run against the static finding at {where}, which stays POSSIBLE."
+        if related:
+            text += f" {len(related)} static finding(s) share its type; shown for reference only, not a link."
+        return text
 
-        return None, "none", None
-
-    def _explain_match(match_tier, b3, b8, judge_rationale, dyn_target):
-        """One or two plain-language sentences for the UI's click-to-expand
-        popover: which static finding this correlated against (the "where")
-        and why the match tier landed where it did (the "why")."""
-        if match_tier == "none" or b3 is None:
-            return "No static finding correlated with this dynamic attempt — evaluated on dynamic evidence alone."
-
-        where = f"{b3.get('file', 'unknown file')}:{b3.get('line', '?')}"
-        if match_tier == "cwe":
-            return f"Matched static finding at {where} on an exact CWE match ({b3.get('cwe_id')})."
-        if match_tier == "judge":
-            reason = judge_rationale or "the LLM judge found no distinguishing evidence between the two."
-            return f"Matched static finding at {where}: same OWASP category, different/missing CWE — an LLM judge concluded it's the same issue against {dyn_target}. {reason}"
-        if match_tier == "owasp":
-            return f"Matched static finding at {where} only by shared OWASP category ({b3.get('category', '?')}) — CWE differs or is missing, and no LLM judge was available or conclusive."
-        if match_tier == "text":
-            return f"Matched static finding at {where} by legacy free-text label similarity — neither side had a usable CWE/OWASP taxonomy."
-        return f"Matched static finding at {where}."
+    def _explain_match(match_tier, b3, related):
+        """Plain-language sentence for the UI's click-to-expand popover: which
+        static finding this was linked to (the "where") and why."""
+        if match_tier == "exact" and b3 is not None:
+            where = f"{b3.get('file', 'unknown file')}:{b3.get('line', '?')}"
+            return f"Linked to the static finding at {where} by its exact finding id: this attempt was run against that finding."
+        text = "No static finding is linked to this dynamic attempt - evaluated on dynamic evidence alone."
+        if related:
+            basis = "CWE" if related[0]["basis"] == "cwe" else "OWASP category"
+            text += (
+                f" {len(related)} static finding(s) share its {basis}; shown for reference only, not a link "
+                "- a shared type does not show which finding was tested."
+            )
+        return text
 
     correlated = []
     b3_matched_indices = set()
 
     for b8 in b8_findings:
         vuln_type = str(b8.get("vulnerability", "")).strip()
-        dyn_result = _normalize_result_label(b8.get("result", b8.get("status", "discarded")))
+        dyn_result = _normalize_result_label(b8.get("result", b8.get("status")))
         target = b8.get("target") or b8.get("endpoint") or "unknown"
         evidence = b8.get("evidence", "No dynamic evidence provided")
         payload_id = b8.get("payload_id")
@@ -263,12 +168,46 @@ def correlate_results(pipeline_results=None, ask_llm=None, target_profile=None):
         video_path = b8.get("video_path")
 
         dyn_taxonomy = infer_taxonomy(b8)
-        matched_index, match_tier, judge_rationale = find_match(b8, dyn_taxonomy, vuln_type)
-        match_found = matched_index is not None
-        matched_b3 = b3_findings[matched_index] if match_found else None
+        linked = linked_indices(b8)
+        match_found = bool(linked)
+        match_tier = "exact" if match_found else "none"
+        matched_b3 = b3_findings[linked[0]] if match_found else None
+        related = [] if match_found else related_static(dyn_taxonomy)
+
+        if dyn_result == "error":
+            # Not tested: always listed, never changes a code finding. It does
+            # not mark the linked finding as matched, so that finding is still
+            # reported as POSSIBLE (static only) further down.
+            score, severity = compute_score(
+                static_confidence=None, dynamic_result="untested", dynamic_confidence=None, match_tier="none"
+            )
+            correlated.append(
+                {
+                    "vulnerability": vuln_type,
+                    "cwe_id": dyn_taxonomy["cwe_id"],
+                    "owasp_category": dyn_taxonomy["owasp_category"],
+                    "target": target,
+                    "payload_id": payload_id,
+                    "screenshot_path": screenshot_path,
+                    "video_path": video_path,
+                    "classification": "NOT_TESTED",
+                    "confidence": "N/A",
+                    "source": "Not tested",
+                    "match_tier": match_tier,
+                    "score": score,
+                    "severity": severity,
+                    "evidence": evidence,
+                    "match_rationale": _explain_not_tested(matched_b3, related),
+                    "related_static_findings": related,
+                    "static_finding_id": static_ids[linked[0]] if match_found else None,
+                    "explanation": None,
+                    "matched_static_finding": None,
+                }
+            )
+            continue
 
         if match_found:
-            b3_matched_indices.add(matched_index)
+            b3_matched_indices.update(linked)
 
         if dyn_result == "confirmed":
             if match_found:
@@ -314,7 +253,9 @@ def correlate_results(pipeline_results=None, ask_llm=None, target_profile=None):
                 "score": score,
                 "severity": severity,
                 "evidence": evidence,
-                "match_rationale": _explain_match(match_tier, matched_b3, b8, judge_rationale, target),
+                "match_rationale": _explain_match(match_tier, matched_b3, related),
+                "related_static_findings": related,
+                "static_finding_id": static_ids[linked[0]] if match_found else None,
                 # Why the *code itself* is a vulnerability (B3's own reasoning,
                 # not this correlation step's) - distinct from match_rationale
                 # above, which explains why this dynamic attempt was matched to
@@ -327,6 +268,7 @@ def correlate_results(pipeline_results=None, ask_llm=None, target_profile=None):
                         "file": matched_b3.get("file"),
                         "line": matched_b3.get("line"),
                         "vulnerability": matched_b3.get("vulnerability"),
+                        "finding_id": static_ids[linked[0]],
                     }
                     if matched_b3
                     else None
@@ -360,7 +302,9 @@ def correlate_results(pipeline_results=None, ask_llm=None, target_profile=None):
                 "score": score,
                 "severity": severity,
                 "evidence": b3.get("evidence", "Static detection only"),
-                "match_rationale": f"No dynamic attempt has correlated with this static finding yet ({b3.get('file', 'unknown file')}:{b3.get('line', '?')}).",
+                "match_rationale": f"No dynamic attempt has been linked to this static finding yet ({b3.get('file', 'unknown file')}:{b3.get('line', '?')}).",
+                "related_static_findings": [],
+                "static_finding_id": static_ids[i],
                 "explanation": b3.get("explanation"),
                 "matched_static_finding": None,
             }
@@ -370,7 +314,9 @@ def correlate_results(pipeline_results=None, ask_llm=None, target_profile=None):
         "status": "complete",
         "total_correlated": len(correlated),
         "results": correlated,
-        "judgments": judgments,
+        # Kept (empty) so saved/live readers that expect the key still work;
+        # the AI judge that filled it was removed.
+        "judgments": {},
     }
 
     os.makedirs("results", exist_ok=True)
@@ -380,7 +326,7 @@ def correlate_results(pipeline_results=None, ask_llm=None, target_profile=None):
     if pipeline_results is not None:
         pipeline_results["B9"] = output
 
-    print(f"[+] B9 finalized. Correlated findings: {len(correlated)} | LLM-judge calls made: {judge_calls_made}")
+    print(f"[+] B9 finalized. Correlated findings: {len(correlated)}")
     return output
 
 

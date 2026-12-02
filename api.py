@@ -8,7 +8,7 @@ import requests
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from starlette.middleware.sessions import SessionMiddleware
 
 from blocks import auth, report, run_history
@@ -541,8 +541,19 @@ def _run_resumed_pipeline(run_id, start_index):
 
 
 # ── Modelos ────────────────────────────────────────────────────────────────────
+class ApprovedPayload(BaseModel):
+    group: int  # position of the payload group in B5_payloads.json
+    payload: int  # position of the payload inside that group's "payloads" list
+
+
 class ValidatePayloadsRequest(BaseModel):
-    approved_indices: list[int]  # indices of the approved payloads
+    # One entry per individually approved payload. The old group-level
+    # "approved_indices" key is deliberately rejected (extra="forbid" plus the
+    # required "approved" field): reading it as "approve the whole group" would
+    # run more payloads than the reviewer selected.
+    model_config = ConfigDict(extra="forbid")
+
+    approved: list[ApprovedPayload]
     comment: str = ""
 
 
@@ -934,6 +945,28 @@ def get_run_report(run_id: int, lang: str = "en"):
     )
 
 
+def _select_approved_payloads(candidates, approved):
+    """Builds the groups to run from the reviewer's individual picks: each
+    returned group is the original group with ONLY its approved payloads.
+    Groups with nothing approved are left out; out-of-range or repeated picks
+    are ignored; the original order is kept. Approving one payload never
+    approves the others generated for the same field."""
+    picked = {}
+    for item in approved:
+        if not (0 <= item.group < len(candidates)):
+            continue
+        payloads = candidates[item.group].get("payloads") or []
+        if 0 <= item.payload < len(payloads):
+            picked.setdefault(item.group, set()).add(item.payload)
+
+    selected = []
+    for group_index in sorted(picked):
+        group = candidates[group_index]
+        payloads = group["payloads"]
+        selected.append({**group, "payloads": [payloads[i] for i in sorted(picked[group_index])]})
+    return selected
+
+
 @protected.post("/api/validate")
 def validate_payloads(body: ValidatePayloadsRequest):
     """
@@ -952,7 +985,7 @@ def validate_payloads(body: ValidatePayloadsRequest):
         all_payloads = json.load(f)
 
     candidates = all_payloads.get("payloads", [])
-    approved = [candidates[i] for i in body.approved_indices if 0 <= i < len(candidates)]
+    approved = _select_approved_payloads(candidates, body.approved)
 
     # save_validated_payloads() (blocks/human_review.py) writes the exact
     # file/shape B7 (execute_attacks -> dynamic_injector.run_payloads)
@@ -961,7 +994,8 @@ def validate_payloads(body: ValidatePayloadsRequest):
     with pipeline_results_lock:
         pipeline_results["B6"] = save_validated_payloads(ACTIVE_TARGET, approved, body.comment)
 
-    log(f"OK B6 - {len(approved)} payloads validated by the researcher")
+    total_payloads = sum(len(g.get("payloads") or []) for g in approved)
+    log(f"OK B6 - {total_payloads} payloads in {len(approved)} targets validated by the researcher")
 
     # Disparar B7 → B9 en background
     thread = threading.Thread(target=_run_from_b7, daemon=True)

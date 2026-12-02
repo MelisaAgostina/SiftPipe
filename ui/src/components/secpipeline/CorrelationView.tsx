@@ -57,7 +57,12 @@ function HighlightedHybridFinding({ entries }: { entries: B9Entry[] }) {
   );
 }
 
-const CLASSIFICATION_OPTIONS: B9Classification[] = ["CONFIRMED", "POSSIBLE", "DESCARTED"];
+const CLASSIFICATION_OPTIONS: B9Classification[] = [
+  "CONFIRMED",
+  "POSSIBLE",
+  "DESCARTED",
+  "NOT_TESTED",
+];
 const SEVERITY_OPTIONS: B9Entry["severity"][] = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 // scoring.py's CONFIDENCE_FOR_MATCH_TIER — the fixed set of values
 // confidence_for_match() ever produces. B9Entry.confidence sometimes carries
@@ -222,6 +227,7 @@ export function CorrelationView({ liveVisible }: { liveVisible: boolean }) {
           const falsePositives = data.results.filter(
             (e) => e.source === "Static (False Positive)",
           ).length;
+          const notTested = data.results.filter((e) => e.classification === "NOT_TESTED").length;
 
           return (
             <section className="space-y-3">
@@ -231,7 +237,7 @@ export function CorrelationView({ liveVisible }: { liveVisible: boolean }) {
 
               <HighlightedHybridFinding entries={data.results} />
 
-              <div className="grid gap-4 md:grid-cols-3">
+              <div className={`grid gap-4 ${notTested > 0 ? "md:grid-cols-4" : "md:grid-cols-3"}`}>
                 <Stat
                   value={`${confirmed}/${data.total_correlated}`}
                   label={t.correlationView.statConfirmed}
@@ -242,6 +248,9 @@ export function CorrelationView({ liveVisible }: { liveVisible: boolean }) {
                   label={t.correlationView.statFalsePositives}
                   tone="neutral"
                 />
+                {notTested > 0 && (
+                  <Stat value={notTested} label={t.correlationView.statNotTested} tone="neutral" />
+                )}
                 <Stat
                   value={data.total_correlated}
                   label={t.correlationView.statTotalAnalyzed}

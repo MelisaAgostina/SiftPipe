@@ -4,7 +4,9 @@ import re
 
 from anthropic import Anthropic
 
+from blocks.idor_probe import build_idor_probe_group
 from blocks.llm import call_llm_json
+from blocks.payload_filter import filter_group
 from blocks.targets import MATTERMOST, result_path
 from blocks.taxonomy import infer_taxonomy
 
@@ -304,7 +306,16 @@ def _enrich(item, dynamic_target, target_taxonomy):
     """Fills in the navigation metadata and taxonomy every B5 payload set needs
     for B7/B9, without overwriting anything the LLM already returned. Takes its
     inputs as parameters (rather than closing over the generate_payloads loop
-    variables) so it can't silently pick up the wrong iteration's target."""
+    variables) so it can't silently pick up the wrong iteration's target.
+
+    A link to a static finding (`static_finding_id`) is never taken from the
+    model's answer, and is never guessed from the keyword match used for the
+    prompt hint: a keyword match doesn't prove which finding a payload tests.
+    It is only carried over if the dynamic target itself already names one
+    (none does yet - a later step adds real links)."""
+    item.pop("static_finding_id", None)
+    if dynamic_target.get("static_finding_id"):
+        item["static_finding_id"] = dynamic_target["static_finding_id"]
     item.setdefault("target", dynamic_target["target"])
     item.setdefault("target_desc", dynamic_target["target"])
     item.setdefault("page_url", dynamic_target.get("page_url"))
@@ -315,7 +326,11 @@ def _enrich(item, dynamic_target, target_taxonomy):
     item.setdefault("owasp_category", target_taxonomy["owasp_category"])
     item.setdefault("payloads", [])
     item.setdefault("rationale", "No rationale returned by LLM.")
-    return item
+    # Last step, so nothing above can put text back: drop payloads matching
+    # KNOWN destructive patterns (count + category kept, never the text) and
+    # redact such matches in the free-text fields. Pattern-based only - it does
+    # not catch all harmful payloads; see blocks/payload_filter.py.
+    return filter_group(item)
 
 
 def generate_payloads(client=None, target_profile=None):
@@ -387,6 +402,10 @@ def generate_payloads(client=None, target_profile=None):
                 )
             )
 
+    idor_group = build_idor_probe_group(static_findings, target_profile)
+    if idor_group is not None:
+        payload_outputs.append(idor_group)
+
     output = {
         "status": "complete",
         "generated_targets": len(payload_outputs),
@@ -395,6 +414,10 @@ def generate_payloads(client=None, target_profile=None):
 
     save_json_file(result_path(target_profile.name, "B5_payloads.json"), output)
 
+    removed = sum((g.get("filtered") or {}).get("count", 0) for g in payload_outputs)
+    if removed:
+        # Count only: the removed text is deliberately never logged.
+        print(f"B5: {removed} payload(s) matched known destructive patterns and were removed before review.")
     print(f"B5 finalized, generated payloads: {len(payload_outputs)}")
     return output
 

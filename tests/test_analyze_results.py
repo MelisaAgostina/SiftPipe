@@ -124,6 +124,9 @@ class TestAnalyzeResults(unittest.TestCase):
             "anomaly_detected": anomaly,
             "detections": ["SQLi"] if anomaly else [],
             "screenshot_path": f"results/dynamic/screenshot_{pid}.png",
+            # B7's proof of which reply this attempt got (see dynamic_injector.py).
+            "reply_verified": True,
+            "reply_sha256": "fp-1",
         }
 
     def test_no_anomaly_findings_are_discarded_without_calling_llm(self):
@@ -203,6 +206,7 @@ class TestAnalyzeResults(unittest.TestCase):
                             "vulnerability": "Injection",
                             "target": "http://x/town-square",
                             "payload": "' OR 1=1",
+                            "reply_sha256": "fp-1",  # same reply as this run's B7 finding
                         }
                     ]
                 },
@@ -220,6 +224,151 @@ class TestAnalyzeResults(unittest.TestCase):
 
         self.assertEqual(calls, [])
         self.assertEqual(out["B8"]["findings"][0]["result"], "confirmed")
+
+    def _write_previous(self, **extra):
+        os.makedirs("results", exist_ok=True)
+        entry = {
+            "payload_id": "1_1",
+            "result": "confirmed",
+            "vulnerability": "Injection",
+            "target": "http://x/town-square",
+            "payload": "' OR 1=1",
+        }
+        entry.update(extra)
+        with open("results/mattermost_B8_dynamic.json", "w", encoding="utf-8") as f:
+            json.dump({"findings": [entry]}, f)
+
+    def _fresh_verdict(self, calls):
+        def fake_ask_llm(prompt):
+            calls.append(prompt)
+            return {
+                "payload_id": "1_1",
+                "target": "http://x/town-square",
+                "payload": "' OR 1=1",
+                "result": "discarded",
+                "vulnerability": "Injection",
+                "confidence": "low",
+                "evidence": "freshly evaluated",
+            }
+
+        return fake_ask_llm
+
+    def test_rerun_does_not_reuse_a_verdict_made_on_a_different_reply(self):
+        # Same payload_id/target/payload, but the reply B7 captured this time
+        # is not the one the old verdict was based on (E6).
+        self._write_previous(reply_sha256="old-reply")
+        calls = []
+        out = analyze_results({"B7": {"findings": [self._b7_finding("1_1", anomaly=True)]}}, self._fresh_verdict(calls))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out["B8"]["findings"][0]["evidence"], "freshly evaluated")
+
+    def test_rerun_does_not_reuse_an_old_verdict_that_has_no_reply_fingerprint(self):
+        # Verdicts saved before fingerprints existed were based on whatever
+        # reply the old capture grabbed - they cannot count as evidence now.
+        self._write_previous()
+        calls = []
+        analyze_results({"B7": {"findings": [self._b7_finding("1_1", anomaly=True)]}}, self._fresh_verdict(calls))
+        self.assertEqual(len(calls), 1)
+
+    def test_rerun_does_not_reuse_when_this_runs_b7_finding_has_no_fingerprint(self):
+        self._write_previous(reply_sha256="fp-1")
+        finding = self._b7_finding("1_1", anomaly=True)
+        del finding["reply_sha256"]
+        calls = []
+        analyze_results({"B7": {"findings": [finding]}}, self._fresh_verdict(calls))
+        self.assertEqual(len(calls), 1)
+
+    def test_b8_entries_carry_the_reply_fingerprint_from_b7_not_from_the_llm(self):
+        calls = []
+
+        def fake_ask_llm(prompt):
+            calls.append(prompt)
+            return {"result": "confirmed", "confidence": "high", "evidence": "x", "reply_sha256": "llm-made-this-up"}
+
+        out = analyze_results({"B7": {"findings": [self._b7_finding("1_1", anomaly=True)]}}, fake_ask_llm)
+        self.assertEqual(out["B8"]["findings"][0]["reply_sha256"], "fp-1")
+
+    def test_b8_entries_carry_the_static_finding_id_from_b7_not_from_the_llm(self):
+        finding = self._b7_finding("1_1", anomaly=True)
+        finding["static_finding_id"] = "sf-from-b7"
+
+        def fake_ask_llm(prompt):
+            return {"result": "confirmed", "confidence": "high", "evidence": "x", "static_finding_id": "sf-llm-fake"}
+
+        out = analyze_results({"B7": {"findings": [finding]}}, fake_ask_llm)
+        self.assertEqual(out["B8"]["findings"][0]["static_finding_id"], "sf-from-b7")
+
+    def test_b8_entries_without_a_link_have_none_even_if_the_llm_invents_one(self):
+        def fake_ask_llm(prompt):
+            return {"result": "confirmed", "confidence": "high", "evidence": "x", "static_finding_id": "sf-llm-fake"}
+
+        out = analyze_results({"B7": {"findings": [self._b7_finding("1_1", anomaly=True)]}}, fake_ask_llm)
+        self.assertIsNone(out["B8"]["findings"][0]["static_finding_id"])
+
+    def test_no_anomaly_and_inconclusive_entries_keep_the_link_too(self):
+        clean = self._b7_finding("1_1", anomaly=False)
+        clean["static_finding_id"] = "sf-1"
+        failed = self._b7_finding("1_2", anomaly=False)
+        failed.update({"inconclusive": True, "status_code": None, "static_finding_id": "sf-2"})
+
+        out = analyze_results({"B7": {"findings": [clean, failed]}}, lambda p: self.fail("no LLM call expected"))
+
+        self.assertEqual([f["static_finding_id"] for f in out["B8"]["findings"]], ["sf-1", "sf-2"])
+
+    def test_reused_verdict_takes_the_link_from_this_runs_b7_not_the_old_entry(self):
+        self._write_previous(reply_sha256="fp-1", static_finding_id="sf-old")
+        finding = self._b7_finding("1_1", anomaly=True)
+        finding["static_finding_id"] = "sf-new"
+        out = analyze_results({"B7": {"findings": [finding]}}, lambda p: self.fail("reuse expected"))
+        self.assertEqual(out["B8"]["findings"][0]["result"], "confirmed")
+        self.assertEqual(out["B8"]["findings"][0]["static_finding_id"], "sf-new")
+
+    def _analyze_with(self, answer, fingerprint="fp-1"):
+        def fake_ask_llm(prompt):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        finding = self._b7_finding("1_1", anomaly=True)
+        finding["reply_sha256"] = fingerprint
+        return analyze_results({"B7": {"findings": [finding]}}, fake_ask_llm)
+
+    def test_ai_call_that_raises_keeps_the_attempt_as_error_instead_of_dropping_it(self):
+        out = self._analyze_with(RuntimeError("connection reset"))
+        self.assertEqual(len(out["B8"]["findings"]), 1)
+        finding = out["B8"]["findings"][0]
+        self.assertEqual(finding["result"], "error")
+        self.assertEqual(finding["payload_id"], "1_1")
+        self.assertIn("connection reset", finding["evidence"])
+
+    def test_ai_answer_without_a_result_is_error_not_discarded(self):
+        out = self._analyze_with({"confidence": "high", "evidence": "looks fine"})
+        self.assertEqual(out["B8"]["findings"][0]["result"], "error")
+
+    def test_ai_answer_with_an_unknown_result_is_error_not_discarded(self):
+        out = self._analyze_with({"result": "maybe-vulnerable", "confidence": "high", "evidence": "x"})
+        self.assertEqual(out["B8"]["findings"][0]["result"], "error")
+
+    def test_ai_answer_that_is_not_an_object_is_error(self):
+        out = self._analyze_with(["confirmed"])
+        self.assertEqual(out["B8"]["findings"][0]["result"], "error")
+
+    def test_ai_answer_that_is_unparsable_text_is_error(self):
+        out = self._analyze_with("this is not json")
+        self.assertEqual(out["B8"]["findings"][0]["result"], "error")
+
+    def test_valid_results_are_kept_and_normalised(self):
+        for given, expected in (("confirmed", "confirmed"), (" Possible ", "possible"), ("DISCARDED", "discarded")):
+            with self.subTest(given=given):
+                # own fingerprint per case: the same reply would (correctly) reuse the saved verdict
+                out = self._analyze_with({"result": given, "confidence": "high", "evidence": "x"}, f"fp-{given}")
+                self.assertEqual(out["B8"]["findings"][0]["result"], expected)
+
+    def test_error_entries_are_never_reused_as_a_verdict_on_rerun(self):
+        self._write_previous(result="error", reply_sha256="fp-1")
+        calls = []
+        analyze_results({"B7": {"findings": [self._b7_finding("1_1", anomaly=True)]}}, self._fresh_verdict(calls))
+        self.assertEqual(len(calls), 1)
 
     def test_rerun_retries_a_prior_api_error_placeholder(self):
         os.makedirs("results", exist_ok=True)
@@ -319,7 +468,9 @@ class TestAnalyzeResults(unittest.TestCase):
         out = analyze_results(pipeline_results, fake_ask_llm)
 
         finding = out["B8"]["findings"][0]
-        self.assertIn(finding["result"], ("confirmed", "possible", "discarded"))
+        # A failed AI review is "error" (not tested): never a verdict, and in
+        # particular never "discarded". "error" is also a valid B8Finding.result.
+        self.assertEqual(finding["result"], "error")
         self.assertEqual(finding["vulnerability"], "API Error")
 
     def test_no_b7_findings_produces_empty_b8_without_calling_llm(self):
@@ -341,6 +492,88 @@ class TestAnalyzeResults(unittest.TestCase):
 
         self.assertEqual(out["B8"]["total_analyzed"], 1)
         self.assertEqual(out["B8"]["findings"][0]["result"], "discarded")
+
+
+class TestAnalyzeResultsDeterministicResult(unittest.TestCase):
+    """
+    An IDOR-probe item carries a deterministic_result ("confirmed" or
+    "discarded") written by the live ID-swap check (B7's dynamic_injector),
+    not a judgment call the LLM needs to make. B8 must write that verdict
+    straight through and skip the LLM call entirely - no Anthropic spend
+    for a result that's already certain.
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def _idor_finding(self, deterministic_result, anomaly, inconclusive=False):
+        return {
+            "payload_id": "idor_userA123",
+            "endpoint": "/api/v4/x",
+            "payload": "GET ... as account B",
+            "vulnerability": "Broken_Access_Control",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "evidence": "evidence text",
+            "status_code": 403,
+            "anomaly_detected": anomaly,
+            "inconclusive": inconclusive,
+            "deterministic_result": deterministic_result,
+            "reply_verified": True,
+            "static_finding_id": "sf-1",
+        }
+
+    def test_deterministic_discarded_skips_the_llm_call(self):
+        pipeline_results = {"B7": {"findings": [self._idor_finding("discarded", anomaly=False)]}}
+
+        def fake_ask_llm(prompt):
+            raise AssertionError("LLM should not be called for a deterministic result")
+
+        out = analyze_results(pipeline_results, fake_ask_llm)
+        finding = out["B8"]["findings"][0]
+        self.assertEqual(finding["result"], "discarded")
+        self.assertEqual(finding["confidence"], "high")
+        self.assertEqual(finding["static_finding_id"], "sf-1")
+
+    def test_deterministic_confirmed_skips_the_llm_call(self):
+        pipeline_results = {"B7": {"findings": [self._idor_finding("confirmed", anomaly=True)]}}
+
+        def fake_ask_llm(prompt):
+            raise AssertionError("LLM should not be called for a deterministic result")
+
+        out = analyze_results(pipeline_results, fake_ask_llm)
+        self.assertEqual(out["B8"]["findings"][0]["result"], "confirmed")
+
+    def test_inconclusive_wins_over_a_stray_deterministic_result(self):
+        # inconclusive and deterministic_result together must never happen in
+        # practice (a network failure never also carries a certain verdict),
+        # but ordering must still hold if it does: inconclusive is checked
+        # first, so this never reaches the deterministic-result branch.
+        #
+        # deterministic_result is deliberately set to "confirmed" here (an
+        # invalid combination with inconclusive=True per the documented
+        # invariant - the two should never both indicate something at once)
+        # precisely so this test can tell the branches apart: with
+        # deterministic_result=None, the deterministic-result guard
+        # (`det_result in ("confirmed", "discarded")`) could never fire
+        # regardless of branch order, so the test would pass even if the
+        # branches were accidentally swapped. A concrete "confirmed" value
+        # means the deterministic branch WOULD produce "confirmed" if it ran
+        # first - so asserting "error" here actually proves inconclusive is
+        # checked first.
+        finding = self._idor_finding("confirmed", anomaly=False, inconclusive=True)
+        finding["status_code"] = None
+        finding["error"] = "idor_seed.json missing"
+        pipeline_results = {"B7": {"findings": [finding]}}
+
+        out = analyze_results(pipeline_results, lambda prompt: (_ for _ in ()).throw(AssertionError("no LLM call")))
+        self.assertEqual(out["B8"]["findings"][0]["result"], "error")
 
 
 if __name__ == "__main__":

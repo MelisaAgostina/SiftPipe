@@ -93,6 +93,9 @@ export type B4Raw = {
   errors: B4ErrorEntry[];
 };
 
+// Count and category only - the removed payload text is never stored or sent.
+export type PayloadFilterSummary = { count: number; categories: Record<string, number> };
+
 export type B5PayloadGroup = {
   target: string | null;
   target_desc: string | null;
@@ -105,6 +108,7 @@ export type B5PayloadGroup = {
   payloads: string[]; // can be empty on LLM error/unexpected type
   rationale: string;
   debug?: { error: string; response_text?: string; message?: string }; // only present on LLM failure
+  filtered?: PayloadFilterSummary; // payloads removed by the known-pattern safety filter; absent on older runs
 };
 export type B5Result = {
   status: "complete";
@@ -163,9 +167,12 @@ export type B8Finding = {
 };
 export type B8Result = { status: "complete"; total_analyzed: number; findings: B8Finding[] };
 
-export type B9Classification = "CONFIRMED" | "POSSIBLE" | "DESCARTED";
+// "NOT_TESTED": the attempt failed or could not be judged (timeout, unreadable
+// reply, AI error...). It is neither confirmed nor discarded and never changes
+// a static finding. Runs saved before it existed simply never contain it.
+export type B9Classification = "CONFIRMED" | "POSSIBLE" | "DESCARTED" | "NOT_TESTED";
 export type B9Source =
-  "Hybrid (Static + Dynamic)" | "Dynamic" | "Static (False Positive)" | "Static";
+  "Hybrid (Static + Dynamic)" | "Dynamic" | "Static (False Positive)" | "Static" | "Not tested";
 export type B9Entry = {
   vulnerability: string;
   cwe_id: string | null;
@@ -177,7 +184,10 @@ export type B9Entry = {
   classification: B9Classification;
   confidence: string; // real observed value includes "MEDIUM " with a trailing space — don't silently trim
   source: B9Source;
-  match_tier: "cwe" | "judge" | "owasp" | "text" | "none";
+  // "exact": the attempt named this exact static finding (the only tier new
+  // runs produce besides "none"). cwe/judge/owasp/text only appear in runs
+  // saved before exact linking.
+  match_tier: "exact" | "cwe" | "judge" | "owasp" | "text" | "none";
   score: number; // 0-1, 3 decimals
   severity: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW";
   evidence: string;
@@ -191,7 +201,18 @@ export type B9Entry = {
     file: string | null;
     line: number | null;
     vulnerability: string | null;
+    finding_id?: string;
   } | null;
+  // The exact static finding this attempt tested, when it named one.
+  static_finding_id?: string | null;
+  // Same-type static findings, listed for reading only - never a link.
+  related_static_findings?: {
+    finding_id: string;
+    file: string | null;
+    line: number | null;
+    vulnerability: string | null;
+    basis: "cwe" | "owasp";
+  }[];
 };
 export type B9Judgment = { verdict: "yes" | "no" | null; rationale: string };
 export type B9Result = {
@@ -239,7 +260,9 @@ export type RunComparison = {
   severity_delta: SeverityDelta;
 };
 
-export type ValidateRequest = { approved_indices: number[]; comment?: string };
+// One entry per individually approved payload: its group and its position inside that group.
+export type ApprovedPayloadRef = { group: number; payload: number };
+export type ValidateRequest = { approved: ApprovedPayloadRef[]; comment?: string };
 export type ValidateResponse = { message: string };
 export type RunPipelineRequest = { mode: "fresh" | "restore" };
 export type RunResponse = { message: string };

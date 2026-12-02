@@ -27,6 +27,9 @@ DYNAMIC_CONFIDENCE_MULTIPLIERS = {"high": 1.0, "medium": 0.85, "low": 0.7}
 
 # How the static/dynamic sides were tied together during correlation.
 MATCH_TIER_WEIGHTS = {
+    "exact": 1.0,  # the dynamic attempt names this exact static finding (finding id)
+    # cwe / judge / owasp / text are no longer produced (a shared type never
+    # links a finding); kept so scores in saved runs still read correctly.
     "cwe": 1.0,  # exact CWE-ID match
     "judge": 0.8,  # LLM judged them the same underlying issue
     "owasp": 0.6,  # same OWASP category only, unresolved by judge
@@ -73,6 +76,7 @@ def severity_for_score(score):
 # already used in the score formula above, just read as a standalone label
 # for the ambiguous (POSSIBLE) cases where it actually adds information.
 CONFIDENCE_FOR_MATCH_TIER = {
+    "exact": "REALLY HIGH",  # the attempt named this exact static finding
     "cwe": "REALLY HIGH",  # exact CWE-ID match between the static and dynamic evidence
     "judge": "HIGH",  # LLM judged both sides to describe the same underlying issue
     "owasp": "MEDIUM",  # same OWASP category only, not confirmed as the same specific issue

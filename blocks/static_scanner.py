@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 
+from blocks.finding_ids import static_finding_id
 from blocks.llm import is_llm_error
 from blocks.targets import MATTERMOST, result_path
 from blocks.taxonomy import OWASP_TOP10_2025
@@ -670,6 +671,9 @@ def run_static_analysis(pipeline_results, ask_llm, target_profile=None):
                         confianza = finding.get("confidence", "").lower()
                         if confianza in ["high", "medium"]:
                             finding["file"] = file_path
+                            # Stable identity so a dynamic attempt can name the
+                            # exact finding it tested (blocks/finding_ids.py).
+                            finding["finding_id"] = static_finding_id(finding)
                             results.append(finding)
                             logger.info(f"[+] Saved: {finding.get('vulnerability')} ({confianza})")
             else:

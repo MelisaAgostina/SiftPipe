@@ -11,22 +11,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import blocks.dynamic_injector as di
 
+AUTO_BODY = object()
+
 
 class FakeRequest:
-    def __init__(self, method):
+    """
+    `body` is the request body as sent. AUTO_BODY (the default) means "whatever
+    payload the page last filled in, JSON-encoded the way Mattermost sends it" -
+    so every older test whose reply is meant to be this attempt's own reply
+    keeps working without spelling out a body. Pass an explicit body (or None
+    for "no body") to model a background request that has nothing to do with
+    the attempt.
+    """
+
+    def __init__(self, method, body=AUTO_BODY, headers=None):
         self.method = method
+        self._body = body
+        self.headers = headers or {}
+        self.redirected_to = None
+        self._response = None
+        self._auto_payload = ""
+
+    @property
+    def post_data_buffer(self):
+        if self._body is AUTO_BODY:
+            return json.dumps({"message": self._auto_payload}).encode("utf-8")
+        if self._body is None:
+            return None
+        return self._body if isinstance(self._body, bytes) else self._body.encode("utf-8")
+
+    def response(self):
+        return self._response
 
 
 class FakeResponse:
-    def __init__(self, url, status, body, method="POST", content_type=""):
+    def __init__(self, url, status, body, method="POST", content_type="", request_body=AUTO_BODY, request_headers=None):
         self.url = url
         self.status = status
         self._body = body
-        self.request = FakeRequest(method)
+        self.request = FakeRequest(method, request_body, request_headers)
+        self.request._response = self
         self.headers = {"content-type": content_type} if content_type else {}
 
     def text(self):
+        if isinstance(self._body, Exception):
+            raise self._body
         return self._body
+
+    def redirects_to(self, other):
+        """Links this response's request to `other`'s, like Playwright's redirected_to."""
+        self.request.redirected_to = other.request
+        return other
 
 
 class FakeLocator:
@@ -60,6 +95,7 @@ class FakeExpectResponse:
 
     def __init__(self, page, predicate, timeout=None):
         self._page = page
+        self._predicate = predicate
         self._info = FakeResponseInfo(None)
 
     def __enter__(self):
@@ -68,11 +104,19 @@ class FakeExpectResponse:
     def __exit__(self, exc_type, exc_val, exc_tb):
         if exc_type is not None:
             return False
-        resp = self._page._next_response()
-        if resp is None:
-            raise di.PlaywrightTimeoutError("no matching response (fake)")
-        self._info.value = resp
-        return False
+        # One queue entry = what the browser emitted during this one submit: a
+        # single response, or a list when background requests fire around it.
+        # Like the real expect_response(), the first one the predicate accepts wins.
+        entry = self._page._next_response()
+        burst = entry if isinstance(entry, list) else [entry]
+        for resp in burst:
+            if resp is None:
+                continue
+            resp.request._auto_payload = self._page.last_filled
+            if self._predicate(resp):
+                self._info.value = resp
+                return False
+        raise di.PlaywrightTimeoutError("no matching response (fake)")
 
 
 class FakeGotoResponse:
@@ -114,6 +158,7 @@ class FakePage:
         self._goto_final_urls = goto_final_urls or {}
         self._goto_errors = goto_errors or {}
         self.url = ""
+        self.last_filled = ""
 
     def _next_response(self):
         if self._call_idx < len(self._responses):
@@ -142,6 +187,9 @@ class FakePage:
             raise di.PlaywrightTimeoutError('Unexpected token "" while parsing css selector ""')
 
     def fill(self, selector, value):
+        self.last_filled = value
+
+    def wait_for_load_state(self, state=None, timeout=None):
         pass
 
     def locator(self, selector):
@@ -254,6 +302,107 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
 
         with patch.object(di, "sync_playwright", fake_sync_playwright):
             return di.run_payloads(self.validated_path, {})
+
+    def test_findings_carry_the_static_finding_id_of_their_payload_set(self):
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/town-square",
+                            "field_id": "post_textbox",
+                            "target": "post_textbox",
+                            "static_finding_id": "sf-abc123",
+                            "payloads": ["hello"],
+                        },
+                        {
+                            "page_url": "http://localhost:8065/other",
+                            "field_id": "other_box",
+                            "target": "other_box",
+                            "payloads": ["hi"],
+                        },
+                    ]
+                },
+                f,
+            )
+        # field 1: auth-probe + 1 payload, field 2: auth-probe + 1 payload
+        result = self._run([None, None, None, None])
+
+        by_id = {f["payload_id"]: f for f in result["findings"]}
+        self.assertEqual(by_id["1_1"]["static_finding_id"], "sf-abc123")
+        self.assertIsNone(by_id["2_1"]["static_finding_id"])
+
+    def test_an_approved_subset_runs_exactly_the_approved_payloads(self):
+        """Group 2 (E4/E7): the reviewer approved 3 of a field's 5 generated
+        payloads, so the saved group holds only those 3. B7 must run exactly
+        those - nothing is re-expanded to the original 5."""
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/town-square",
+                            "field_id": "post_textbox",
+                            "target": "post_textbox",
+                            "payloads": ["p1", "p3", "p4"],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        attempted = []
+        real_execute_one = di._execute_one
+
+        def spy(browser, storage_state, page_url, selector, payload, pid, *rest):
+            attempted.append(payload)
+            return real_execute_one(browser, storage_state, page_url, selector, payload, pid, *rest)
+
+        with patch.object(di, "_execute_one", spy):
+            result = self._run([None] * 4)  # auth-probe + 3 approved payloads
+
+        self.assertEqual(result["total_executed"], 4)
+        # The anonymous probe's own benign value, then exactly the 3 approved payloads.
+        self.assertEqual(attempted, ["siftpipe_probe", "p1", "p3", "p4"])
+
+    def test_a_saved_file_with_a_known_destructive_payload_never_runs_it(self):
+        """A validated_payloads.json written before the filter existed (replayed
+        or resumed straight into B7) is re-checked here: matching payloads are
+        dropped before any attempt, and a group left empty is skipped (no
+        auth-probe for it either)."""
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/town-square",
+                            "field_id": "post_textbox",
+                            "target": "post_textbox",
+                            "payloads": ["p1", "'; DROP TABLE users;--", "p3"],
+                        },
+                        {
+                            "page_url": "http://localhost:8065/other",
+                            "field_id": "other_box",
+                            "target": "other_box",
+                            "payloads": ["; rm -rf /"],
+                        },
+                    ]
+                },
+                f,
+            )
+
+        attempted = []
+        real_execute_one = di._execute_one
+
+        def spy(browser, storage_state, page_url, selector, payload, pid, *rest):
+            attempted.append(payload)
+            return real_execute_one(browser, storage_state, page_url, selector, payload, pid, *rest)
+
+        with patch.object(di, "_execute_one", spy):
+            result = self._run([None] * 3)  # auth-probe + 2 surviving payloads
+
+        self.assertEqual(attempted, ["siftpipe_probe", "p1", "p3"])
+        self.assertEqual(result["total_executed"], 3)
 
     def test_file_upload_target_is_skipped(self):
         # Leading None is the auth-probe response (timeout -> not vulnerable,
@@ -865,3 +1014,413 @@ class TestDjangoErrorMarkers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+BASE = "http://localhost:8065"
+
+
+class TestRequestCarriesPayload(unittest.TestCase):
+    """
+    E1: a reply only counts if the request that produced it carried this
+    attempt's payload - however the browser encoded it on the wire.
+    """
+
+    PAYLOAD = "<img src=x onerror=alert(1)>"
+
+    def _req(self, body, headers=None):
+        return FakeRequest("POST", body, headers)
+
+    def test_plain_json_body(self):
+        body = json.dumps({"message": self.PAYLOAD, "channel_id": "abc"})
+        self.assertTrue(di._request_carries_payload(self._req(body), self.PAYLOAD))
+
+    def test_json_body_with_unicode_escapes(self):
+        # JSON may write "<" as <; the decoded value is still the payload.
+        body = r'{"message": "<img src=x onerror=alert(1)>"}'
+        self.assertTrue(di._request_carries_payload(self._req(body), self.PAYLOAD))
+
+    def test_json_body_with_escaped_quotes(self):
+        payload = "' OR '1'=\"1\""
+        body = json.dumps({"message": payload})
+        self.assertTrue(di._request_carries_payload(self._req(body), payload))
+
+    def test_url_encoded_form_body(self):
+        from urllib.parse import urlencode
+
+        body = urlencode({"csrf": "t0ken", "comment": self.PAYLOAD})
+        headers = {"content-type": "application/x-www-form-urlencoded"}
+        self.assertTrue(di._request_carries_payload(self._req(body, headers), self.PAYLOAD))
+
+    def test_url_encoded_form_with_plus_for_space(self):
+        payload = "' OR 1=1 --"
+        body = "q=%27+OR+1%3D1+--"
+        self.assertTrue(di._request_carries_payload(self._req(body), payload))
+
+    def test_multipart_form_body(self):
+        body = (
+            '--XYZ\r\nContent-Disposition: form-data; name="csrf"\r\n\r\nt0ken\r\n'
+            f'--XYZ\r\nContent-Disposition: form-data; name="context"\r\n\r\n{self.PAYLOAD}\r\n'
+            "--XYZ--\r\n"
+        )
+        headers = {"content-type": "multipart/form-data; boundary=XYZ"}
+        self.assertTrue(di._request_carries_payload(self._req(body, headers), self.PAYLOAD))
+
+    def test_browser_line_ending_normalisation_is_tolerated(self):
+        payload = "line1\nline2"
+        body = "text=line1%0D%0Aline2"
+        self.assertTrue(di._request_carries_payload(self._req(body), payload))
+
+    def test_json_nested_inside_a_string_value(self):
+        body = json.dumps({"props": json.dumps({"message": self.PAYLOAD})})
+        self.assertTrue(di._request_carries_payload(self._req(body), self.PAYLOAD))
+
+    def test_background_request_without_the_payload_is_rejected(self):
+        body = json.dumps({"user_ids": ["a"], "status": "online"})
+        self.assertFalse(di._request_carries_payload(self._req(body), self.PAYLOAD))
+
+    def test_payload_that_is_only_a_substring_of_another_value_is_rejected(self):
+        body = json.dumps({"message": "please do not " + self.PAYLOAD})
+        self.assertFalse(di._request_carries_payload(self._req(body), self.PAYLOAD))
+
+    def test_request_with_no_body_is_rejected(self):
+        self.assertFalse(di._request_carries_payload(self._req(None), self.PAYLOAD))
+
+    def test_empty_payload_never_matches(self):
+        self.assertFalse(di._request_carries_payload(self._req(json.dumps({"message": ""})), ""))
+
+    def test_is_reply_to_attempt_still_requires_post_same_origin_non_static(self):
+        body = json.dumps({"message": self.PAYLOAD})
+        ok = FakeResponse(f"{BASE}/api/v4/posts", 201, "{}", request_body=body)
+        self.assertTrue(di._is_reply_to_attempt(ok, BASE, self.PAYLOAD))
+        get = FakeResponse(f"{BASE}/api/v4/posts", 200, "{}", method="GET", request_body=body)
+        self.assertFalse(di._is_reply_to_attempt(get, BASE, self.PAYLOAD))
+        other = FakeResponse("http://evil.example/api", 200, "{}", request_body=body)
+        self.assertFalse(di._is_reply_to_attempt(other, BASE, self.PAYLOAD))
+        static = FakeResponse(f"{BASE}/static/app.js", 200, "{}", request_body=body)
+        self.assertFalse(di._is_reply_to_attempt(static, BASE, self.PAYLOAD))
+
+
+class TestReplyIsTiedToTheAttempt(unittest.TestCase):
+    """
+    E1/E2 through the real _execute_one() with a fake browser: background
+    requests that fire first are ignored, and an attempt with no tied reply is
+    "not tested" - never filled in with an unrelated reply.
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def _attempt(self, burst, payload="' OR '1'='1"):
+        page = FakePage([burst])
+        browser = FakeBrowser(page)
+        return di._execute_one(browser, {}, f"{BASE}/town-square", "#post_textbox", payload, "1_1", di.MATTERMOST, "t")
+
+    def _status_update(self):
+        return FakeResponse(
+            f"{BASE}/api/v4/users/status/ids",
+            200,
+            '[{"user_id":"u1","status":"online"}]',
+            request_body=json.dumps(["u1"]),
+        )
+
+    def test_background_reply_first_is_ignored_and_the_real_reply_is_used(self):
+        real = FakeResponse(f"{BASE}/api/v4/posts", 201, '{"id":"p1"}')
+        result = self._attempt([self._status_update(), real])
+        self.assertEqual(result["status_code"], 201)
+        self.assertEqual(result["response_body"], '{"id":"p1"}')
+        self.assertTrue(result["reply_verified"])
+        self.assertEqual(result["reply_url"], f"{BASE}/api/v4/posts")
+
+    def test_only_an_unrelated_reply_means_not_tested(self):
+        result = self._attempt([self._status_update()])
+        self.assertIsNone(result["status_code"])
+        self.assertEqual(result["response_body"], "")
+        self.assertFalse(result["reply_verified"])
+        self.assertIn("No matching same-origin POST", result["error"])
+
+    def test_unreadable_body_is_not_a_verified_reply(self):
+        broken = FakeResponse(f"{BASE}/api/v4/posts", 200, RuntimeError("boom"))
+        result = self._attempt([broken])
+        self.assertFalse(result["reply_verified"])
+        self.assertIn("Could not read response body", result["error"])
+
+    def test_verified_reply_carries_a_fingerprint_that_changes_with_the_reply(self):
+        a = self._attempt([FakeResponse(f"{BASE}/api/v4/posts", 201, "A")])
+        b = self._attempt([FakeResponse(f"{BASE}/api/v4/posts", 201, "B")])
+        c = self._attempt([FakeResponse(f"{BASE}/api/v4/posts", 201, "A")])
+        self.assertTrue(a["reply_sha256"])
+        self.assertNotEqual(a["reply_sha256"], b["reply_sha256"])
+        self.assertEqual(a["reply_sha256"], c["reply_sha256"])
+
+    def test_no_fingerprint_without_a_verified_reply(self):
+        result = self._attempt([self._status_update()])
+        self.assertIsNone(result["reply_sha256"])
+
+
+class TestRedirectReplyChain(unittest.TestCase):
+    """
+    NaViQ-style form: the POST itself answers 302 (body unreadable) and the
+    browser then loads the next page. That page is only used when it is
+    reached through this POST's own redirect chain - never because a GET
+    merely happened to arrive afterwards. (Fake data only: not run against a
+    live NaViQ.)
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def _attempt(self, burst):
+        page = FakePage([burst])
+        return di._execute_one(FakeBrowser(page), {}, f"{BASE}/form", "#id_x", "payload-1", "1_1", di.MATTERMOST, "t")
+
+    def _post_302(self):
+        return FakeResponse(f"{BASE}/form", 302, RuntimeError("Response body is unavailable for redirect responses"))
+
+    def test_real_chain_uses_the_page_the_post_redirected_to(self):
+        post = self._post_302()
+        landed = FakeResponse(f"{BASE}/thanks", 200, "<html>thanks</html>", method="GET", content_type="text/html")
+        post.redirects_to(landed)
+        result = self._attempt([post, landed])
+        self.assertEqual(result["status_code"], 200)
+        self.assertIn("thanks", result["response_body"])
+        self.assertTrue(result["reply_verified"])
+        self.assertTrue(result["reply_via_redirect"])
+        self.assertEqual([c["status"] for c in result["reply_chain"]], [302, 200])
+
+    def test_unrelated_get_after_the_post_is_never_used(self):
+        post = self._post_302()  # no redirected_to: nothing links the GET to this POST
+        unrelated = FakeResponse(f"{BASE}/other", 200, "<html>other</html>", method="GET", content_type="text/html")
+        result = self._attempt([post, unrelated])
+        self.assertIsNone(result["status_code"])
+        self.assertEqual(result["response_body"], "")
+        self.assertFalse(result["reply_verified"])
+        self.assertIn("redirect", result["error"].lower())
+
+    def test_broken_chain_is_not_tested(self):
+        post = self._post_302()
+        dead = FakeResponse(f"{BASE}/thanks", 200, "x", method="GET")
+        post.redirects_to(dead)
+        dead.request._response = None  # the redirected request never produced a response
+        result = self._attempt([post])
+        self.assertIsNone(result["status_code"])
+        self.assertFalse(result["reply_verified"])
+        self.assertIn("redirect", result["error"].lower())
+
+    def test_chain_that_leaves_the_target_origin_is_not_used(self):
+        post = self._post_302()
+        away = FakeResponse("http://elsewhere.example/x", 200, "x", method="GET")
+        post.redirects_to(away)
+        result = self._attempt([post])
+        self.assertFalse(result["reply_verified"])
+        self.assertIsNone(result["status_code"])
+
+
+class TestRunPayloadsRoutesIdorProbeItems(unittest.TestCase):
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+        os.makedirs("results", exist_ok=True)
+        self.validated_path = "results/validated_payloads.json"
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def test_idor_probe_item_is_routed_to_run_idor_probe_not_the_form_loop(self):
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "mechanism": "idor_probe",
+                            "page_url": "/api/v4/x",
+                            "static_finding_id": "sf-1",
+                            "payloads": ["GET ..."],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        fake_result = {
+            "payload_id": "idor_userA123",
+            "target": "/api/v4/x",
+            "endpoint": "/api/v4/x",
+            "field_id": None,
+            "payload": "GET ...",
+            "static_finding_id": "sf-1",
+            "vulnerability": "Broken_Access_Control",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "status_code": 403,
+            "anomaly_detected": False,
+            "inconclusive": False,
+            "deterministic_result": "discarded",
+            "evidence": "not exposed",
+        }
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(FakePage({}))
+
+        # patch.object's third positional arg ("new") swaps in that exact
+        # object - a bare lambda there would make `mock_probe` the lambda
+        # itself, which has no assert_called_once(). Passing return_value=
+        # instead leaves `new` unset, so patch.object auto-creates a real
+        # MagicMock (preset to return fake_result) and hands that back.
+        with (
+            patch.object(di, "sync_playwright", fake_sync_playwright),
+            patch.object(di, "run_idor_probe", return_value=fake_result) as mock_probe,
+        ):
+            result = di.run_payloads(self.validated_path, {})
+
+        mock_probe.assert_called_once()
+        called_item, called_target_profile, called_run_id = mock_probe.call_args.args
+        self.assertEqual(called_item.get("mechanism"), "idor_probe")
+        self.assertEqual(called_item.get("page_url"), "/api/v4/x")
+        self.assertEqual(called_target_profile, di.MATTERMOST)
+        self.assertEqual(called_run_id, "adhoc")
+        self.assertIn(fake_result, result["findings"])
+        self.assertEqual(result["total_executed"], 1)
+        self.assertEqual(result["anomalies_found"], 0)
+
+    def test_idor_probe_item_with_anomaly_detected_is_counted(self):
+        # Same routing as above, but with the mocked run_idor_probe result's
+        # anomaly_detected flipped to True - confirms anomalies_found actually
+        # tracks the IDOR branch's own finding instead of always reading 0.
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "mechanism": "idor_probe",
+                            "page_url": "/api/v4/x",
+                            "static_finding_id": "sf-1",
+                            "payloads": ["GET ..."],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        fake_result = {
+            "payload_id": "idor_userA123",
+            "target": "/api/v4/x",
+            "endpoint": "/api/v4/x",
+            "field_id": None,
+            "payload": "GET ...",
+            "static_finding_id": "sf-1",
+            "vulnerability": "Broken_Access_Control",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "status_code": 200,
+            "anomaly_detected": True,
+            "inconclusive": False,
+            "deterministic_result": "confirmed",
+            "evidence": "exposed another user's data",
+        }
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(FakePage({}))
+
+        with (
+            patch.object(di, "sync_playwright", fake_sync_playwright),
+            patch.object(di, "run_idor_probe", return_value=fake_result),
+        ):
+            result = di.run_payloads(self.validated_path, {})
+
+        self.assertEqual(result["total_executed"], 1)
+        self.assertEqual(result["anomalies_found"], 1)
+        self.assertIn(fake_result, result["findings"])
+
+    def test_ordinary_form_field_items_are_unaffected_by_the_idor_branch(self):
+        # Regression: an item with no "mechanism" key must still go through
+        # the existing selector/auth-probe/payload-loop path unchanged.
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/town-square",
+                            "field_id": "post_textbox",
+                            "target": "post_textbox",
+                            "payloads": ["hello"],
+                        }
+                    ]
+                },
+                f,
+            )
+        page = FakePage({})
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(page)
+
+        with patch.object(di, "sync_playwright", fake_sync_playwright):
+            result = di.run_payloads(self.validated_path, {})
+
+        self.assertGreaterEqual(result["total_executed"], 1)
+        self.assertTrue(any(f.get("field_id") == "post_textbox" for f in result["findings"]))
+
+    def test_idor_probe_result_with_explicit_none_payload_id_gets_the_fallback_id(self):
+        # run_idor_probe()'s own failure-path returns explicitly set
+        # "payload_id": None (missing/malformed seed, missing post_text) -
+        # setdefault() only fills in a key that's ABSENT, never one already
+        # present with value None, so the old `idor_finding.setdefault(...)`
+        # fallback never actually fired in exactly the case it existed for.
+        # This pins the fix: the saved finding's payload_id, the log line,
+        # and the saved evidence filename must all use the fallback id.
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "mechanism": "idor_probe",
+                            "page_url": "/api/v4/x",
+                            "static_finding_id": "sf-1",
+                            "payloads": ["GET ..."],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        fake_result = {
+            "payload_id": None,
+            "target": "/api/v4/x",
+            "endpoint": "/api/v4/x",
+            "field_id": None,
+            "payload": "GET ...",
+            "static_finding_id": "sf-1",
+            "vulnerability": "Broken_Access_Control",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "status_code": None,
+            "anomaly_detected": False,
+            "inconclusive": True,
+            "deterministic_result": None,
+            "evidence": "idor_seed.json missing or malformed",
+        }
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(FakePage({}))
+
+        with (
+            patch.object(di, "sync_playwright", fake_sync_playwright),
+            patch.object(di, "run_idor_probe", return_value=fake_result),
+        ):
+            result = di.run_payloads(self.validated_path, {})
+
+        saved_finding = result["findings"][0]
+        self.assertEqual(saved_finding["payload_id"], "1_idor")

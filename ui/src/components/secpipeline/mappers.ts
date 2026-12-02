@@ -95,7 +95,10 @@ export function mapB5Group(g: B5PayloadGroup, idx: number, t: Strings): UIFindin
 
   return {
     tone: "posible",
-    bannerLabel: `${g.payloads.length} payload(s)`,
+    // Kept count first, removed count separately (not a blended total).
+    bannerLabel:
+      `${g.payloads.length} payload(s)` +
+      (g.filtered?.count ? t.mappers.removedByFilterSuffix(g.filtered.count) : ""),
     category,
     title,
     location: location || undefined,
@@ -139,7 +142,9 @@ export function mapB9Entry(e: B9Entry): UIFinding {
       ? "confirmada"
       : e.classification === "POSSIBLE"
         ? "posible"
-        : "descartada";
+        : e.classification === "NOT_TESTED"
+          ? "error" // its own tone: never shown like a ruled-out (discarded) finding
+          : "descartada";
   const { category: readableCategory, title } = splitVulnerability(e.vulnerability);
   const matched = e.matched_static_finding;
   const location = matched?.file
