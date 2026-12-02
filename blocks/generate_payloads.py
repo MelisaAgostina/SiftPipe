@@ -5,6 +5,7 @@ import re
 from anthropic import Anthropic
 
 from blocks.llm import call_llm_json
+from blocks.payload_filter import filter_group
 from blocks.targets import MATTERMOST, result_path
 from blocks.taxonomy import infer_taxonomy
 
@@ -324,7 +325,11 @@ def _enrich(item, dynamic_target, target_taxonomy):
     item.setdefault("owasp_category", target_taxonomy["owasp_category"])
     item.setdefault("payloads", [])
     item.setdefault("rationale", "No rationale returned by LLM.")
-    return item
+    # Last step, so nothing above can put text back: drop payloads matching
+    # KNOWN destructive patterns (count + category kept, never the text) and
+    # redact such matches in the free-text fields. Pattern-based only - it does
+    # not catch all harmful payloads; see blocks/payload_filter.py.
+    return filter_group(item)
 
 
 def generate_payloads(client=None, target_profile=None):
@@ -404,6 +409,10 @@ def generate_payloads(client=None, target_profile=None):
 
     save_json_file(result_path(target_profile.name, "B5_payloads.json"), output)
 
+    removed = sum((g.get("filtered") or {}).get("count", 0) for g in payload_outputs)
+    if removed:
+        # Count only: the removed text is deliberately never logged.
+        print(f"B5: {removed} payload(s) matched known destructive patterns and were removed before review.")
     print(f"B5 finalized, generated payloads: {len(payload_outputs)}")
     return output
 

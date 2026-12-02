@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { mapB3Finding, mapB8Finding, mapB9Entry } from "./mappers";
+import { mapB3Finding, mapB5Group, mapB8Finding, mapB9Entry } from "./mappers";
 import { en } from "@/lib/en";
-import type { B3Finding, B8Finding, B9Entry } from "@/lib/types";
+import type { B3Finding, B5PayloadGroup, B8Finding, B9Entry } from "@/lib/types";
 
 function b3Finding(overrides: Partial<B3Finding> = {}): B3Finding {
   return {
@@ -155,5 +155,36 @@ describe("mapB9Entry - NOT_TESTED", () => {
     const ui = mapB9Entry(b9Entry({ classification: "POSSIBLE", match_tier: "owasp" }));
     expect(ui.bannerLabel).toBe("POSSIBLE");
     expect(ui.tone).toBe("posible");
+  });
+});
+
+describe("mapB5Group", () => {
+  function group(overrides: Partial<B5PayloadGroup> = {}): B5PayloadGroup {
+    return {
+      target: "q",
+      target_desc: "Search box",
+      page_url: "http://x/search",
+      action: null,
+      field_id: "q",
+      field_name: "query",
+      cwe_id: null,
+      owasp_category: null,
+      payloads: ["a", "b"],
+      rationale: "r",
+      ...overrides,
+    };
+  }
+
+  it("shows the kept count and, separately, the removed count when the filter removed some", () => {
+    const ui = mapB5Group(
+      group({ filtered: { count: 3, categories: { sql_destructive: 3 } } }),
+      0,
+      en,
+    );
+    expect(ui.bannerLabel).toBe("2 payload(s) · 3 removed");
+  });
+
+  it("keeps the plain label for groups with no filter summary (older runs)", () => {
+    expect(mapB5Group(group(), 0, en).bannerLabel).toBe("2 payload(s)");
   });
 });

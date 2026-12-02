@@ -179,6 +179,12 @@ export type Strings = {
     commentLabel: string;
     commentPlaceholder: string;
     validateAndContinue: (count: number) => string;
+    selectGroupLabel: (name: string) => string;
+    filterNotice: (count: number, detail: string) => string;
+    filterNoticeLimit: string;
+    filterCategories: Record<string, string>;
+    groupRemovedChip: (count: number) => string;
+    allRemovedByFilter: string;
   };
   queryState: {
     loading: string;
@@ -238,6 +244,7 @@ export type Strings = {
     inputLabel: string;
     errorLlmLabel: string;
     formTitleConnector: (formName: string, method: string) => string;
+    removedByFilterSuffix: (count: number) => string;
   };
   welcomeCard: {
     title: string;

@@ -95,7 +95,10 @@ export function mapB5Group(g: B5PayloadGroup, idx: number, t: Strings): UIFindin
 
   return {
     tone: "posible",
-    bannerLabel: `${g.payloads.length} payload(s)`,
+    // Kept count first, removed count separately (not a blended total).
+    bannerLabel:
+      `${g.payloads.length} payload(s)` +
+      (g.filtered?.count ? t.mappers.removedByFilterSuffix(g.filtered.count) : ""),
     category,
     title,
     location: location || undefined,

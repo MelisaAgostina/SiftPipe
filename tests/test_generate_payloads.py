@@ -451,6 +451,49 @@ class TestGeneratePayloads(unittest.TestCase):
         self.assertEqual(item["payloads"], [])
         self.assertIn("debug", item)
 
+    @patch.object(gp, "ask_llm")
+    def test_known_destructive_payloads_never_reach_the_saved_file(self, mock_ask_llm):
+        mock_ask_llm.return_value = {
+            "payloads": ["<b>x</b>", "'; DROP TABLE users;--", "; rm -rf /"],
+            "rationale": "stacked query with DROP TABLE users",
+        }
+
+        output = gp.generate_payloads(client=object())
+
+        item = output["payloads"][0]
+        self.assertEqual(item["payloads"], ["<b>x</b>"])
+        self.assertEqual(item["filtered"], {"count": 2, "categories": {"sql_destructive": 1, "os_destructive": 1}})
+        raw = Path("results/mattermost_B5_payloads.json").read_text(encoding="utf-8")
+        self.assertNotIn("DROP TABLE", raw)
+        self.assertNotIn("rm -rf", raw)
+
+    @patch.object(gp, "ask_llm")
+    def test_a_group_whose_payloads_are_all_blocked_is_still_saved_empty(self, mock_ask_llm):
+        mock_ask_llm.return_value = {"payloads": ["; shutdown -h now"], "rationale": "r"}
+
+        output = gp.generate_payloads(client=object())
+
+        item = output["payloads"][0]
+        self.assertEqual(item["payloads"], [])
+        self.assertEqual(item["filtered"]["count"], 1)
+
+    @patch.object(gp, "ask_llm")
+    def test_destructive_text_in_a_failed_response_is_redacted(self, mock_ask_llm):
+        mock_ask_llm.return_value = {"error": "bad json", "response_text": '{"payloads": ["; rm -rf /"]'}
+
+        gp.generate_payloads(client=object())
+
+        raw = Path("results/mattermost_B5_payloads.json").read_text(encoding="utf-8")
+        self.assertNotIn("rm -rf", raw)
+
+    @patch.object(gp, "ask_llm")
+    def test_clean_groups_have_no_filtered_field(self, mock_ask_llm):
+        mock_ask_llm.return_value = {"payloads": ["<b>x</b>"], "rationale": "ok"}
+
+        output = gp.generate_payloads(client=object())
+
+        self.assertNotIn("filtered", output["payloads"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

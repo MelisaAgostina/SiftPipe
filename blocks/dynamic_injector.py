@@ -8,6 +8,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from blocks.crawler import is_same_origin
+from blocks.human_review import drop_destructive
 from blocks.mattermost_auth import find_working_selector
 from blocks.targets import MATTERMOST, evidence_dir, result_path
 from blocks.taxonomy import infer_taxonomy
@@ -764,6 +765,13 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
         validated = raw.get("payloads", [])
     else:
         validated = raw
+
+    # Files saved before the safety filter existed can reach here unchecked
+    # (replay, or resume straight into B7), so re-check at execution time too.
+    # Known destructive patterns only - not a guarantee about what remains.
+    validated, removed = drop_destructive(validated)
+    if removed:
+        print(f"[B7] {removed} payload(s) matched known destructive patterns and were not run.")
 
     base = evidence_dir(target_profile.name, run_id)
     os.makedirs(f"{base}/dynamic", exist_ok=True)

@@ -220,6 +220,17 @@ export const en: Strings = {
     commentLabel: "COMMENT (OPTIONAL)",
     commentPlaceholder: "Notes about this validation...",
     validateAndContinue: (count) => `Validate ${count} payload(s) and continue to attack execution`,
+    selectGroupLabel: (name) => `Select all payloads for ${name}`,
+    filterNotice: (count, detail) =>
+      `${count} payload(s) removed by the safety filter (${detail}).`,
+    filterNoticeLimit:
+      "The filter only catches known destructive patterns, not all harmful payloads. Review the remaining payloads as usual.",
+    filterCategories: {
+      sql_destructive: "destructive SQL",
+      os_destructive: "destructive OS command",
+    },
+    groupRemovedChip: (count) => `${count} removed by the safety filter`,
+    allRemovedByFilter: "all generated payloads were removed by the safety filter",
   },
   queryState: {
     loading: "Loading...",
@@ -283,6 +294,7 @@ export const en: Strings = {
     inputLabel: "INPUT",
     errorLlmLabel: "ERROR LLM",
     formTitleConnector: (formName, method) => `${formName} — inputs via ${method}`,
+    removedByFilterSuffix: (count) => ` · ${count} removed`,
   },
   welcomeCard: {
     title: "Welcome!",
