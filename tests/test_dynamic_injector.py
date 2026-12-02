@@ -365,6 +365,45 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         # The anonymous probe's own benign value, then exactly the 3 approved payloads.
         self.assertEqual(attempted, ["siftpipe_probe", "p1", "p3", "p4"])
 
+    def test_a_saved_file_with_a_known_destructive_payload_never_runs_it(self):
+        """A validated_payloads.json written before the filter existed (replayed
+        or resumed straight into B7) is re-checked here: matching payloads are
+        dropped before any attempt, and a group left empty is skipped (no
+        auth-probe for it either)."""
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/town-square",
+                            "field_id": "post_textbox",
+                            "target": "post_textbox",
+                            "payloads": ["p1", "'; DROP TABLE users;--", "p3"],
+                        },
+                        {
+                            "page_url": "http://localhost:8065/other",
+                            "field_id": "other_box",
+                            "target": "other_box",
+                            "payloads": ["; rm -rf /"],
+                        },
+                    ]
+                },
+                f,
+            )
+
+        attempted = []
+        real_execute_one = di._execute_one
+
+        def spy(browser, storage_state, page_url, selector, payload, pid, *rest):
+            attempted.append(payload)
+            return real_execute_one(browser, storage_state, page_url, selector, payload, pid, *rest)
+
+        with patch.object(di, "_execute_one", spy):
+            result = self._run([None] * 3)  # auth-probe + 2 surviving payloads
+
+        self.assertEqual(attempted, ["siftpipe_probe", "p1", "p3"])
+        self.assertEqual(result["total_executed"], 3)
+
     def test_file_upload_target_is_skipped(self):
         # Leading None is the auth-probe response (timeout -> not vulnerable,
         # no finding) that now runs once per field before its payloads.
