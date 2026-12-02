@@ -143,6 +143,22 @@ describe("PayloadReviewView", () => {
     expect(screen.getByText("0 of 3 selected")).toBeInTheDocument();
   });
 
+  it("the group checkbox looks different when only some of its payloads are selected", () => {
+    setup(true, [group({ payloads: ["a0", "a1", "a2"] })]);
+    const groupBox = screen.getByRole("checkbox", { name: /select all payloads/i });
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "a1" }));
+    expect(groupBox).toHaveAttribute("aria-checked", "mixed");
+    expect(groupBox.querySelector(".lucide-minus")).not.toBeNull();
+    expect(groupBox.querySelector(".lucide-check")).toBeNull();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "a0" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "a2" }));
+    expect(groupBox).toHaveAttribute("aria-checked", "true");
+    expect(groupBox.querySelector(".lucide-check")).not.toBeNull();
+    expect(groupBox.querySelector(".lucide-minus")).toBeNull();
+  });
+
   it("marks a group with no payloads as unselectable and says why", () => {
     setup(true, [group({ payloads: [] })]);
 
