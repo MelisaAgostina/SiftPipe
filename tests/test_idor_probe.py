@@ -480,6 +480,390 @@ class TestRunIdorProbe(unittest.TestCase):
         mock_get.assert_not_called()
 
 
+class TestFindNaviqIdorProbeFinding(unittest.TestCase):
+    def test_matches_by_file_suffix_and_line(self):
+        findings = [
+            {"file": "naviq-src/naviq/evaluation/utils.py", "line": 246, "vulnerability": "IDOR", "cwe_id": "CWE-639"},
+            {"file": "naviq-src/naviq/evaluation/utils.py", "line": 13, "vulnerability": "IDOR", "cwe_id": "CWE-639"},
+        ]
+        self.assertEqual(idor.find_naviq_idor_probe_finding(findings)["line"], 246)
+
+    def test_wrong_line_in_the_right_file_does_not_match(self):
+        findings = [{"file": "naviq-src/naviq/evaluation/utils.py", "line": 13, "cwe_id": "CWE-639"}]
+        self.assertIsNone(idor.find_naviq_idor_probe_finding(findings))
+
+    def test_empty_or_missing_findings_returns_none(self):
+        self.assertIsNone(idor.find_naviq_idor_probe_finding([]))
+        self.assertIsNone(idor.find_naviq_idor_probe_finding(None))
+
+    def test_wrong_cwe_at_the_right_location_does_not_match(self):
+        findings = [{"file": "naviq-src/naviq/evaluation/utils.py", "line": 246, "cwe_id": "CWE-22"}]
+        self.assertIsNone(idor.find_naviq_idor_probe_finding(findings))
+
+    def test_line_as_string_still_matches(self):
+        findings = [{"file": "naviq-src/naviq/evaluation/utils.py", "line": "246", "cwe_id": "CWE-639"}]
+        self.assertEqual(idor.find_naviq_idor_probe_finding(findings)["line"], "246")
+
+    def test_a_different_file_with_the_right_line_does_not_match(self):
+        # Guards against a loose suffix match - evaluation/utils.py is the
+        # intended file; a different utils.py elsewhere in the tree at the
+        # same line number must not accidentally match.
+        findings = [{"file": "naviq-src/naviq/navitools/utils.py", "line": 246, "cwe_id": "CWE-639"}]
+        self.assertIsNone(idor.find_naviq_idor_probe_finding(findings))
+
+
+class TestBuildNaviqIdorProbeGroup(unittest.TestCase):
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def _seed_path(self):
+        from blocks.targets import idor_seed_path
+
+        return idor_seed_path("naviq")
+
+    def _write_seed(self, content=None):
+        path = self._seed_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content or '{"evaluation_id": 7, "marker_title": "siftpipe-idor-marker-naviq"}')
+
+    _FINDING = {
+        "file": "naviq-src/naviq/evaluation/utils.py",
+        "line": 246,
+        "vulnerability": "IDOR",
+        "cwe_id": "CWE-639",
+    }
+
+    def _naviq_profile(self):
+        from blocks.targets import NAVIQ
+
+        return NAVIQ
+
+    def test_returns_none_without_a_matching_static_finding(self):
+        self._write_seed()
+        self.assertIsNone(idor.build_idor_probe_group([], self._naviq_profile()))
+
+    def test_returns_none_without_seed_data(self):
+        findings = [dict(self._FINDING)]
+        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+
+    def test_group_carries_the_static_finding_id_and_marks_its_mechanism(self):
+        self._write_seed()
+        findings = [dict(self._FINDING)]
+        group = idor.build_idor_probe_group(findings, self._naviq_profile())
+        from blocks.finding_ids import static_finding_id
+
+        self.assertEqual(group["mechanism"], "idor_probe")
+        self.assertEqual(group["static_finding_id"], static_finding_id(findings[0]))
+        self.assertEqual(group["field_id"], None)
+        self.assertIn("/naviq/evaluation/7/question/", group["page_url"])
+        self.assertEqual(len(group["payloads"]), 1)
+
+    def test_malformed_seed_json_returns_none_without_raising(self):
+        self._write_seed(content='{"evaluation_id": 7, "marker_title": ')  # truncated JSON
+        findings = [dict(self._FINDING)]
+        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+
+    def test_seed_missing_marker_title_returns_none_without_raising(self):
+        self._write_seed(content='{"evaluation_id": 7}')
+        findings = [dict(self._FINDING)]
+        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+
+    def test_seed_with_non_numeric_evaluation_id_returns_none(self):
+        self._write_seed(content='{"evaluation_id": "not-a-number", "marker_title": "m"}')
+        findings = [dict(self._FINDING)]
+        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+
+    def test_mattermost_seed_does_not_satisfy_the_naviq_builder(self):
+        # A Mattermost-shaped seed file at the naviq path (wrong keys
+        # entirely) must be treated as unusable, not partially accepted.
+        self._write_seed(content='{"user_id": "u", "channel_id": "c", "post_text": "t"}')
+        findings = [dict(self._FINDING)]
+        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+
+    def test_group_payload_text_is_not_a_destructive_string(self):
+        self._write_seed()
+        findings = [dict(self._FINDING)]
+        group = idor.build_idor_probe_group(findings, self._naviq_profile())
+        self.assertNotIn("filtered", group)
+
+    def test_default_target_profile_still_builds_mattermost_group(self):
+        # Dispatch sanity check: omitting target_profile (or passing
+        # Mattermost explicitly) must never accidentally route through the
+        # NaViQ builder - the two seed shapes are incompatible.
+        mm_seed_path = idor_seed_path_for("mattermost")
+        os.makedirs(os.path.dirname(mm_seed_path), exist_ok=True)
+        with open(mm_seed_path, "w", encoding="utf-8") as f:
+            f.write('{"user_id": "userA123", "channel_id": "chanA456", "post_text": "siftpipe-idor-marker-xyz"}')
+        findings = [{"file": "server/channels/api4/post.go", "line": 364, "vulnerability": "IDOR", "cwe_id": "CWE-639"}]
+        group = idor.build_idor_probe_group(findings, None)
+        self.assertIn("userA123", group["page_url"])
+
+
+def idor_seed_path_for(target_name):
+    from blocks.targets import idor_seed_path
+
+    return idor_seed_path(target_name)
+
+
+class TestRunNaviqIdorProbe(unittest.TestCase):
+    def setUp(self):
+        from blocks.targets import NAVIQ, idor_seed_path
+
+        self.naviq_profile = NAVIQ
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+        self.seed_path = idor_seed_path("naviq")
+        os.makedirs(os.path.dirname(self.seed_path), exist_ok=True)
+        with open(self.seed_path, "w", encoding="utf-8") as f:
+            f.write('{"evaluation_id": 7, "marker_title": "siftpipe-idor-marker-naviq"}')
+        self.item = {
+            "page_url": "/naviq/evaluation/7/question/0/",
+            "static_finding_id": "sf-naviq123",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "payloads": ["GET ... as account B"],
+        }
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def _fake_login_sequence(self, sessionid="sidB", csrftoken="csrfB"):
+        """Returns (fake_get, fake_post) for a Django-style session login:
+        GET the login page sets a csrftoken cookie, POST the form sets a
+        sessionid cookie - both carried on the same requests.Session."""
+
+        def fake_get(self_session, url, timeout=None, **k):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b"<form></form>"
+            resp.cookies.set("csrftoken", csrftoken)
+            self_session.cookies.update(resp.cookies)
+            return resp
+
+        def fake_post(self_session, url, data=None, headers=None, timeout=None, **k):
+            resp = requests.Response()
+            resp.status_code = 302
+            resp._content = b""
+            resp.cookies.set("sessionid", sessionid)
+            self_session.cookies.update(resp.cookies)
+            return resp
+
+        return fake_get, fake_post
+
+    def test_content_match_is_confirmed(self):
+        fake_get, fake_post = self._fake_login_sequence()
+
+        def fake_target_get(self_session, url, timeout=None, allow_redirects=None, **k):
+            if "login" in url:
+                return fake_get(self_session, url, timeout=timeout)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b"<html>siftpipe-idor-marker-naviq</html>"
+            return resp
+
+        with (
+            patch("requests.Session.get", fake_target_get, create=True),
+            patch("requests.Session.post", fake_post, create=True),
+        ):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertTrue(result["anomaly_detected"])
+        self.assertEqual(result["deterministic_result"], "confirmed")
+        self.assertFalse(result["inconclusive"])
+        self.assertEqual(result["static_finding_id"], "sf-naviq123")
+
+    def test_no_content_match_on_200_is_discarded(self):
+        fake_get, fake_post = self._fake_login_sequence()
+
+        def fake_target_get(self_session, url, timeout=None, allow_redirects=None, **k):
+            if "login" in url:
+                return fake_get(self_session, url, timeout=timeout)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b"<html>nothing relevant here</html>"
+            return resp
+
+        with (
+            patch("requests.Session.get", fake_target_get, create=True),
+            patch("requests.Session.post", fake_post, create=True),
+        ):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertFalse(result["anomaly_detected"])
+        self.assertEqual(result["deterministic_result"], "discarded")
+        self.assertFalse(result["inconclusive"])
+
+    def test_404_is_discarded(self):
+        fake_get, fake_post = self._fake_login_sequence()
+
+        def fake_target_get(self_session, url, timeout=None, allow_redirects=None, **k):
+            if "login" in url:
+                return fake_get(self_session, url, timeout=timeout)
+            resp = requests.Response()
+            resp.status_code = 404
+            resp._content = b"<html>Not Found</html>"
+            return resp
+
+        with (
+            patch("requests.Session.get", fake_target_get, create=True),
+            patch("requests.Session.post", fake_post, create=True),
+        ):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertFalse(result["anomaly_detected"])
+        self.assertEqual(result["deterministic_result"], "discarded")
+        self.assertFalse(result["inconclusive"])
+
+    def test_302_redirect_is_inconclusive_not_discarded(self):
+        # A login-required redirect (account B's session didn't actually
+        # authenticate) must never be misread as a real 404 "ownership
+        # held" rejection - it says nothing about the finding either way.
+        fake_get, fake_post = self._fake_login_sequence()
+
+        def fake_target_get(self_session, url, timeout=None, allow_redirects=None, **k):
+            if "login" in url:
+                return fake_get(self_session, url, timeout=timeout)
+            resp = requests.Response()
+            resp.status_code = 302
+            resp._content = b""
+            resp.headers["Location"] = "/accounts/login/?next=/naviq/evaluation/7/question/0/"
+            return resp
+
+        with (
+            patch("requests.Session.get", fake_target_get, create=True),
+            patch("requests.Session.post", fake_post, create=True),
+        ):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertTrue(result["inconclusive"])
+        self.assertIsNone(result["deterministic_result"])
+
+    def test_500_is_inconclusive_not_discarded(self):
+        fake_get, fake_post = self._fake_login_sequence()
+
+        def fake_target_get(self_session, url, timeout=None, allow_redirects=None, **k):
+            if "login" in url:
+                return fake_get(self_session, url, timeout=timeout)
+            resp = requests.Response()
+            resp.status_code = 500
+            resp._content = b""
+            return resp
+
+        with (
+            patch("requests.Session.get", fake_target_get, create=True),
+            patch("requests.Session.post", fake_post, create=True),
+        ):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertTrue(result["inconclusive"])
+        self.assertIsNone(result["deterministic_result"])
+
+    def test_login_without_csrf_cookie_is_inconclusive_not_a_crash(self):
+        def fake_get_no_csrf(self_session, url, timeout=None, **k):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b"<form></form>"
+            return resp
+
+        with (
+            patch("requests.Session.get", fake_get_no_csrf, create=True),
+            patch("requests.Session.post") as mock_post,
+        ):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertTrue(result["inconclusive"])
+        self.assertIsNone(result["deterministic_result"])
+        mock_post.assert_not_called()
+
+    def test_login_without_sessionid_cookie_is_inconclusive_not_a_crash(self):
+        def fake_get(self_session, url, timeout=None, **k):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b"<form></form>"
+            resp.cookies.set("csrftoken", "csrfB")
+            self_session.cookies.update(resp.cookies)
+            return resp
+
+        def fake_post_no_sessionid(self_session, url, data=None, headers=None, timeout=None, **k):
+            resp = requests.Response()
+            resp.status_code = 200  # failed login re-renders the form with 200
+            resp._content = b"<form>bad credentials</form>"
+            return resp
+
+        with (
+            patch("requests.Session.get", fake_get, create=True),
+            patch("requests.Session.post", fake_post_no_sessionid, create=True),
+        ):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertTrue(result["inconclusive"])
+        self.assertIsNone(result["deterministic_result"])
+
+    def test_connection_error_during_login_is_inconclusive_not_a_crash(self):
+        def fake_get_fails(self_session, url, timeout=None, **k):
+            raise requests.ConnectionError("refused")
+
+        with patch("requests.Session.get", fake_get_fails, create=True):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertTrue(result["inconclusive"])
+        self.assertIsNone(result["deterministic_result"])
+
+    def test_missing_seed_is_inconclusive_not_discarded(self):
+        os.remove(self.seed_path)
+        result = idor.run_idor_probe(self.item, self.naviq_profile)
+        self.assertTrue(result["inconclusive"])
+        self.assertIsNone(result["deterministic_result"])
+
+    def test_absolute_url_page_url_is_rejected_before_any_network_call(self):
+        self.item["page_url"] = "http://evil.example.com/steal"
+
+        with (
+            patch("requests.Session.get", create=True) as mock_get,
+            patch("requests.Session.post", create=True) as mock_post,
+        ):
+            result = idor.run_idor_probe(self.item, self.naviq_profile)
+
+        self.assertTrue(result["inconclusive"])
+        self.assertIsNone(result["deterministic_result"])
+        mock_get.assert_not_called()
+        mock_post.assert_not_called()
+
+    def test_never_calls_anything_but_get_on_the_target(self):
+        fake_get, fake_post = self._fake_login_sequence()
+        calls = []
+
+        def recording_target_get(self_session, url, timeout=None, allow_redirects=None, **k):
+            if "login" in url:
+                return fake_get(self_session, url, timeout=timeout)
+            calls.append(url)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b"<html></html>"
+            return resp
+
+        with (
+            patch("requests.Session.get", recording_target_get, create=True),
+            patch("requests.Session.post", fake_post, create=True),
+            patch("requests.Session.put", create=True) as mock_put,
+            patch("requests.Session.delete", create=True) as mock_delete,
+        ):
+            idor.run_idor_probe(self.item, self.naviq_profile)
+
+        mock_put.assert_not_called()
+        mock_delete.assert_not_called()
+        self.assertEqual(len(calls), 1)
+
+
 class TestSameOriginTargetUrl(unittest.TestCase):
     # Direct unit test of the second validation layer itself (urljoin +
     # netloc comparison), independent of run_idor_probe's own setup/seed

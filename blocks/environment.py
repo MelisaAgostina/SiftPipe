@@ -3,7 +3,9 @@ blocks/environment.py
 Handles Docker lifecycle and environment reset for reproducible pipeline runs.
 """
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -442,6 +444,10 @@ def naviq_reset_plan():
     for command in NAVIQ_SEED_COMMANDS:
         steps.append((command, [NAVIQ_VENV_PYTHON, "manage.py", command]))
     steps.append(("create_test_account", None))
+    # Must come after create_test_account: it looks account A up by
+    # username to own the Evaluation it seeds, so account A has to exist
+    # first.
+    steps.append(("create_idor_seed", None))
     return steps
 
 
@@ -499,6 +505,89 @@ def naviq_create_test_account(log_fn=print):
         env=_naviq_manage_env(),
     )
     log_fn(f"[env] NaViQ test account '{username}' ready.")
+
+
+_NAVIQ_IDOR_MARKER_TITLE = "siftpipe-idor-marker-naviq"
+
+
+def naviq_create_idor_seed(log_fn=print):
+    """
+    Optional setup for blocks/idor_probe.py's NaViQ half - the same role
+    seed.py plays for Mattermost's IDOR probe (group 3), but via
+    manage.py shell -c the same way naviq_create_test_account() above
+    already does, since this is also just two extra rows in the same local
+    db.sqlite3: no new command file for a one-off test fixture.
+
+    Skipped entirely - not an error - if NAVIQ_IDOR_B_USERNAME/
+    NAVIQ_IDOR_B_PASSWORD aren't set, so a .env that predates this feature
+    keeps ordinary NaViQ seeding working unchanged (the same "optional env
+    vars" shape idor_probe.py's Mattermost half already uses - see
+    .env.example and MM_IDOR_* there).
+
+    Creates (or reuses) a second, unprivileged account ("account B") and one
+    Evaluation owned by the existing NAVIQ_USERNAME account ("account A"),
+    titled with a fixed marker string, then writes that evaluation's id and
+    the marker title to evidence/naviq/idor_seed.json
+    (blocks/targets.py::idor_seed_path) for idor_probe.py to read. Both the
+    account and the Evaluation are get_or_create()'d, like
+    naviq_create_test_account() - safe to call again on an already-seeded
+    instance.
+    """
+    from blocks.targets import idor_seed_path
+
+    b_username = os.getenv("NAVIQ_IDOR_B_USERNAME")
+    b_password = os.getenv("NAVIQ_IDOR_B_PASSWORD")
+    if not b_username or not b_password:
+        log_fn("[env] NAVIQ_IDOR_B_USERNAME/NAVIQ_IDOR_B_PASSWORD not set - skipping NaViQ IDOR probe setup.")
+        return
+
+    a_username = os.getenv("NAVIQ_USERNAME", "siftpipe_test")
+    b_email = f"{b_username}@example.local"
+    marker_title = _NAVIQ_IDOR_MARKER_TITLE
+
+    script = (
+        "from django.contrib.auth import get_user_model\n"
+        "from allauth.account.models import EmailAddress\n"
+        "from evaluation.models import Evaluation, QualityProfile\n"
+        "User = get_user_model()\n"
+        f"user_b, _ = User.objects.get_or_create(username={b_username!r}, defaults={{'email': {b_email!r}}})\n"
+        f"user_b.email = {b_email!r}\n"
+        f"user_b.set_password({b_password!r})\n"
+        "user_b.save()\n"
+        "EmailAddress.objects.filter(user=user_b).delete()\n"
+        f"EmailAddress.objects.create(user=user_b, email={b_email!r}, verified=True, primary=True)\n"
+        f"user_a = User.objects.get(username={a_username!r})\n"
+        "profile = QualityProfile.objects.first()\n"
+        "if profile is None:\n"
+        "    raise RuntimeError('No QualityProfile exists yet - run the seed_* management commands first')\n"
+        f"evaluation, _ = Evaluation.objects.get_or_create(\n"
+        f"    user=user_a, title={marker_title!r}, defaults={{'quality_profile': profile}}\n"
+        f")\n"
+        "print(f'OK: evaluation_id={evaluation.id}')\n"
+    )
+
+    log_fn(f"[env] Creating/resetting NaViQ IDOR probe account '{b_username}' and seed evaluation...")
+    result = subprocess.run(
+        [NAVIQ_VENV_PYTHON, "manage.py", "shell", "-c", script],
+        cwd=NAVIQ_DIR,
+        check=True,
+        env=_naviq_manage_env(),
+        capture_output=True,
+        text=True,
+    )
+    match = re.search(r"evaluation_id=(\d+)", result.stdout)
+    if not match:
+        raise RuntimeError(
+            f"[env] Could not read the seeded evaluation id back from NaViQ. stdout={result.stdout!r} "
+            f"stderr={result.stderr!r}"
+        )
+    evaluation_id = int(match.group(1))
+
+    seed_path = idor_seed_path("naviq")
+    os.makedirs(os.path.dirname(seed_path), exist_ok=True)
+    with open(seed_path, "w", encoding="utf-8") as f:
+        json.dump({"evaluation_id": evaluation_id, "marker_title": marker_title}, f)
+    log_fn(f"[env] NaViQ IDOR probe seed ready (evaluation_id={evaluation_id}).")
 
 
 # Module-level handle to the spawned dev-server subprocess, if any this
@@ -627,14 +716,23 @@ def naviq_fresh_reset(log_fn=print):
     2. Run migrations
     3. Run the documented seed commands, in order
     4. Recreate the test account
-    5. Ensure the dev server itself is running (see ensure_naviq_server_running)
-    6. Clear SiftPipe's own old results (shared with Mattermost's reset)
+    5. Create the IDOR probe's second account + seed Evaluation, if
+       NAVIQ_IDOR_B_USERNAME/NAVIQ_IDOR_B_PASSWORD are set (optional - see
+       naviq_create_idor_seed)
+    6. Ensure the dev server itself is running (see ensure_naviq_server_running)
+    7. Clear SiftPipe's own old results (shared with Mattermost's reset)
+
+    Known limitation, disclosed rather than silently skipped: in the
+    containerized stack (sidecar branch below), step 5 doesn't run at all -
+    docker/naviq/entrypoint.sh only mirrors steps 2-4, not this new one. The
+    IDOR probe's NaViQ half is only set up this way against a local,
+    non-containerized NaViQ dev server.
     """
     log_fn("\n=== INITIATING NAVIQ FRESH RESET ===")
     if _sidecar_url():
         # The sidecar deletes db.sqlite3 and restarts the naviq container, whose own
         # entrypoint (docker/naviq/entrypoint.sh) then migrates, seeds and recreates
-        # the test account - steps 2-4 below - before serving.
+        # the test account - steps 2-4 above - before serving. It does not run step 5.
         log_fn("[env] Asking the sidecar to reset NaViQ (delete db, restart container)...")
         _sidecar_post("/naviq/reset")
         _wait_for_naviq_container(log_fn, NAVIQ_CONTAINER_READY_TIMEOUT)
@@ -646,6 +744,8 @@ def naviq_fresh_reset(log_fn=print):
             naviq_delete_db(log_fn=log_fn)
         elif step_name == "create_test_account":
             naviq_create_test_account(log_fn=log_fn)
+        elif step_name == "create_idor_seed":
+            naviq_create_idor_seed(log_fn=log_fn)
         else:
             log_fn(f"[env] Running NaViQ '{step_name}'...")
             try:
