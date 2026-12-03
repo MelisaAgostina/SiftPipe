@@ -11,8 +11,20 @@ COMPOSE_FILES=(-f "$SIFTPIPE_REPO_ROOT/mattermost/docker-compose.yml" -f "$SIFTP
 ENV_FILES=(--env-file "$SIFTPIPE_REPO_ROOT/mattermost/.env" --env-file "$SIFTPIPE_REPO_ROOT/.env")
 PROJECT=(-p siftpipe)
 
+# juiceshop is compose-profile-gated (docker-compose.yml): --profile juiceshop
+# only gets passed when .env's JUICESHOP_ENABLED is exactly "true", so a
+# deploy that forgets to set it never even creates the container - same
+# "hidden unless enabled" guarantee JUICESHOP_ENABLED gives at the Python/UI
+# layer (blocks/targets.py). Read directly from .env (not sourced into this
+# shell) since Compose's own --env-file above only reaches the containers,
+# not this script's own conditionals.
+PROFILE_ARGS=()
+if [ "$(grep -E '^JUICESHOP_ENABLED=' "$SIFTPIPE_REPO_ROOT/.env" 2>/dev/null | tail -1 | cut -d= -f2)" = "true" ]; then
+  PROFILE_ARGS=(--profile juiceshop)
+fi
+
 compose() {
-  docker compose "${PROJECT[@]}" "${ENV_FILES[@]}" "${COMPOSE_FILES[@]}" "$@"
+  docker compose "${PROJECT[@]}" "${ENV_FILES[@]}" "${COMPOSE_FILES[@]}" "${PROFILE_ARGS[@]}" "$@"
 }
 
 sidecar_post() {
@@ -54,6 +66,9 @@ case "$cmd" in
       naviq)
         sidecar_post /naviq/reset
         ;;
+      juiceshop)
+        sidecar_post /juiceshop/reset
+        ;;
       history)
         if [ "${2:-}" != "RESET" ]; then
           echo "This permanently deletes SiftPipe's run history. Re-run as: $0 reset history RESET" >&2
@@ -71,7 +86,7 @@ print(urllib.request.urlopen(req, timeout=120).read())
 "
         ;;
       *)
-        echo "Usage: $0 reset {mattermost|naviq|history RESET}" >&2
+        echo "Usage: $0 reset {mattermost|naviq|juiceshop|history RESET}" >&2
         exit 1
         ;;
     esac

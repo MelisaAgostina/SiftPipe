@@ -10,6 +10,12 @@ services:
     environment:
       - MM_URL=http://mattermost:8065
       - NAVIQ_URL=http://naviq:8001
+      # Juice Shop (JUICESHOP_ENABLED, blocks/targets.py) only matters when
+      # the "juiceshop" compose profile is actually active (see the service
+      # below) - setting this unconditionally is harmless when it isn't: no
+      # container answers at this name, so it behaves the same as every
+      # other target being unreachable before its own container exists.
+      - JUICESHOP_URL=http://juiceshop:3000
       - SIDECAR_URL=http://sidecar:8080
       - PLAYWRIGHT_HEADLESS=true
     volumes:
@@ -22,11 +28,23 @@ services:
     networks:
       - app-net
       - control-net
+      # juiceshop-net (below) is how siftpipe-api reaches the juiceshop
+      # service by name - not a sign that Juice Shop can reach anything
+      # beyond itself: juiceshop-net is internal:true and juiceshop is the
+      # ONLY other member, so this grants siftpipe-api one extra route out,
+      # never Juice Shop a route anywhere else.
+      - juiceshop-net
     depends_on:
       init-permissions:
         condition: service_completed_successfully
       naviq:
         condition: service_healthy
+      # Deliberately NOT naviq's pattern: no depends_on entry for juiceshop
+      # at all, in either direction - its own Dockerfile/HEALTHCHECK history
+      # doesn't exist yet to depend on, and per the production-safety
+      # requirement, siftpipe-api's own health must never be coupled to
+      # whether the juiceshop container (profile-gated, possibly not even
+      # running) is up.
 
   sidecar:
     build:
@@ -48,6 +66,11 @@ services:
       - NAVIQ_DB_PATH=${NAVIQ_SRC_PATH}/db.sqlite3
       - NAVIQ_COMPOSE_FILES=${SIFTPIPE_REPO_ROOT}/docker-compose.yml
       - NAVIQ_COMPOSE_SERVICE=naviq
+      # No volume-wipe vars (unlike mattermost/naviq above) - juiceshop has
+      # no bind-mounted data volume to wipe; compose_recreate_service()
+      # (sidecar/docker_ops.py) discards its whole container layer instead.
+      - JUICESHOP_COMPOSE_FILES=${SIFTPIPE_REPO_ROOT}/docker-compose.yml
+      - JUICESHOP_COMPOSE_SERVICE=juiceshop
       - SIFTPIPE_HISTORY_DB_PATH=${SIFTPIPE_REPO_ROOT}/siftpipe_history.db
       - SIFTPIPE_COMPOSE_FILES=${SIFTPIPE_REPO_ROOT}/docker-compose.yml
       - SIFTPIPE_COMPOSE_SERVICE=siftpipe-api
@@ -80,6 +103,27 @@ services:
     depends_on:
       init-permissions:
         condition: service_completed_successfully
+
+  # Third target (benchmarks/juiceshop/ measurement use case) - the official
+  # image, unmodified, not a custom Dockerfile: there is no reason of our own
+  # to rebuild it, we only need it running and network-isolated. Gated on the
+  # "juiceshop" compose profile (docker compose --profile juiceshop, wired by
+  # deploy.sh when .env's JUICESHOP_ENABLED=true) - with no profile active,
+  # this service doesn't even get created, the same "hidden unless enabled"
+  # guarantee JUICESHOP_ENABLED gives at the Python/UI layer in
+  # blocks/targets.py. Deliberately deliberately minimal and locked down
+  # (production-safety requirement, confirmed 2026-12-03): no published
+  # ports, no Caddy route, no env_file/secrets, no docker socket, no host
+  # mounts, and only on juiceshop-net (internal:true, siftpipe-api the only
+  # other member) - this app is intentionally full of real vulnerabilities,
+  # so it gets no path to anything except the one container that scans it.
+  juiceshop:
+    image: bkimminich/juice-shop:v20.5.0
+    restart: unless-stopped
+    profiles: ["juiceshop"]
+    mem_limit: 512m
+    networks:
+      - juiceshop-net
 
   # On Linux, bind-mounted host dirs must be owned by the UID each container runs as
   # (10001 for siftpipe-api/naviq/caddy, 2000 for mattermost) or they crash-loop on first write.
@@ -131,3 +175,12 @@ networks:
     name: app-net
   control-net:
     name: control-net
+  # internal:true - no gateway to the outside, no route to the host's link-
+  # local metadata address (169.254.169.254) either, since that's reached
+  # via the normal default-route path this network deliberately has none
+  # of. Required test before Phase 1 is "done" (production-safety
+  # requirement, confirmed 2026-12-03): from inside the juiceshop container,
+  # both a request to 169.254.169.254 and to the open internet must fail.
+  juiceshop-net:
+    name: juiceshop-net
+    internal: true

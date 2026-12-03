@@ -59,3 +59,13 @@ test-fixtures/naviq-stub/db.sqlite3
 # scratch, not permanent project documentation.
 docs/superpowers/
 .superpowers/
+
+# Juice Shop benchmark/answer-key material (scripts/juiceshop_answer_key.py's
+# output) — must never be committed or shipped in any image; see .dockerignore too.
+benchmarks/juiceshop/
+
+# Personal, never-deployed local override for exposing Juice Shop on
+# 127.0.0.1 during development - deploy.sh/ssm-deploy.sh never reference
+# this file, unlike docker-compose.override.yml which IS shipped by
+# ./deploy.sh up on the real box.
+docker-compose.juiceshop-local.yml

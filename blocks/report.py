@@ -423,7 +423,7 @@ OWASP_ES = {
     "A10": "Manejo Inadecuado de Condiciones Excepcionales",
 }
 
-TARGET_LABELS = {"mattermost": "Mattermost", "naviq": "NaViQ"}
+TARGET_LABELS = {"mattermost": "Mattermost", "naviq": "NaViQ", "juiceshop": "Juice Shop"}
 
 
 def _esc(value) -> str:

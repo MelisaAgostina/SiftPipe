@@ -557,5 +557,120 @@ class TestWaitForMattermostWebapp(unittest.TestCase):
         browser.close.assert_called_once()
 
 
+class TestJuiceshopCreateTestAccount(unittest.TestCase):
+    """
+    blocks/environment.py::juiceshop_create_test_account() - registers the
+    pipeline's test account via the live POST /api/Users/ API (confirmed
+    live 2026-12-03 against v20.5.0: {email, password, passwordRepeat,
+    securityQuestion: {id}, securityAnswer}), after fetching the first
+    entry of GET /api/SecurityQuestions/ for the id - mechanical ("first in
+    the API's own order"), not a hand-picked question text, and version-
+    robust against a future Juice Shop renumbering its questions.
+    """
+
+    def setUp(self):
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "JUICESHOP_URL": "http://juiceshop-test:3000",
+                "JUICESHOP_EMAIL": "siftpipe_test@example.local",
+                "JUICESHOP_PASSWORD": "SiftPipeTest_2026!",
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+
+    def test_fetches_the_first_security_question_and_registers(self):
+        questions_resp = MagicMock(status_code=200)
+        questions_resp.json.return_value = {
+            "status": "success",
+            "data": [{"id": 7, "question": "Name of your favorite pet?"}, {"id": 1, "question": "..."}],
+        }
+        register_resp = MagicMock(status_code=201)
+
+        with (
+            patch.object(env.requests, "get", return_value=questions_resp) as get,
+            patch.object(env.requests, "post", return_value=register_resp) as post,
+        ):
+            env.juiceshop_create_test_account(log_fn=lambda *a: None)
+
+        get.assert_called_once_with("http://juiceshop-test:3000/api/SecurityQuestions/", timeout=10)
+        post.assert_called_once()
+        url, kwargs = post.call_args.args[0], post.call_args.kwargs
+        self.assertEqual(url, "http://juiceshop-test:3000/api/Users/")
+        body = kwargs["json"]
+        self.assertEqual(body["email"], "siftpipe_test@example.local")
+        self.assertEqual(body["password"], "SiftPipeTest_2026!")
+        self.assertEqual(body["passwordRepeat"], "SiftPipeTest_2026!")
+        self.assertEqual(body["securityQuestion"], {"id": 7})
+        self.assertTrue(body["securityAnswer"])
+
+    def test_treats_duplicate_email_as_already_seeded_not_an_error(self):
+        questions_resp = MagicMock(status_code=200)
+        questions_resp.json.return_value = {"status": "success", "data": [{"id": 7, "question": "..."}]}
+        duplicate_resp = MagicMock(
+            status_code=400,
+            text='{"message":"Validation error","errors":[{"field":"email","message":"email must be unique"}]}',
+        )
+
+        with (
+            patch.object(env.requests, "get", return_value=questions_resp),
+            patch.object(env.requests, "post", return_value=duplicate_resp),
+        ):
+            env.juiceshop_create_test_account(log_fn=lambda *a: None)  # must not raise
+
+    def test_raises_on_any_other_registration_failure(self):
+        questions_resp = MagicMock(status_code=200)
+        questions_resp.json.return_value = {"status": "success", "data": [{"id": 7, "question": "..."}]}
+        error_resp = MagicMock(status_code=500, text="Internal Server Error")
+
+        with (
+            patch.object(env.requests, "get", return_value=questions_resp),
+            patch.object(env.requests, "post", return_value=error_resp),
+        ):
+            with self.assertRaises(RuntimeError):
+                env.juiceshop_create_test_account(log_fn=lambda *a: None)
+
+    def test_raises_if_no_security_questions_are_returned(self):
+        empty_resp = MagicMock(status_code=200)
+        empty_resp.json.return_value = {"status": "success", "data": []}
+
+        with patch.object(env.requests, "get", return_value=empty_resp):
+            with self.assertRaises(RuntimeError):
+                env.juiceshop_create_test_account(log_fn=lambda *a: None)
+
+
+class TestJuiceshopFreshReset(unittest.TestCase):
+    """
+    juiceshop_fresh_reset() is sidecar-only by design (production-safety
+    decision, 2026-12-03): Juice Shop's isolation properties only exist
+    inside the containerized stack, so unlike Mattermost/NaViQ there is no
+    bare-local-dev fallback - it must raise a clear error instead of
+    silently doing something unsafe when no sidecar is configured.
+    """
+
+    def test_raises_clearly_when_no_sidecar_is_configured(self):
+        with _without_sidecar_env():
+            with self.assertRaisesRegex(RuntimeError, "containerized stack"):
+                env.juiceshop_fresh_reset(log_fn=lambda *a: None)
+
+    def test_sidecar_mode_resets_waits_seeds_and_clears_results(self):
+        with (
+            patch.dict(os.environ, SIDECAR_ENV),
+            patch.object(env, "_sidecar_post") as post,
+            patch.object(env, "_wait_for_juiceshop_container") as wait,
+            patch.object(env, "juiceshop_create_test_account") as seed,
+            patch.object(env, "clear_results_folder") as clear,
+        ):
+            env.juiceshop_fresh_reset(log_fn=lambda *a: None)
+
+        post.assert_called_once_with("/juiceshop/reset")
+        wait.assert_called_once()
+        seed.assert_called_once()
+        clear.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

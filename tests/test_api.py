@@ -309,9 +309,15 @@ class TestApiRoutes(unittest.TestCase):
     # ── /api/target (MULTI_TARGET_PLAN.md Phase 5 Task 5.3) ────────────────
 
     def test_get_active_target_lists_both_profiles(self):
+        # Asserts against api.TARGETS itself, not a hardcoded {"mattermost",
+        # "naviq"} literal - the real invariant is "available" mirrors
+        # TARGETS exactly, whatever it currently holds. A hardcoded set broke
+        # the moment JUICESHOP_ENABLED=true in the environment legitimately
+        # added a third profile (blocks/targets.py's _build_targets()) - this
+        # version stays correct either way, which is what it should test.
         result = api.get_active_target()
         self.assertEqual(result["name"], self._active_target.name)
-        self.assertEqual({t["name"] for t in result["available"]}, {"mattermost", "naviq"})
+        self.assertEqual({t["name"] for t in result["available"]}, set(api.TARGETS))
 
     def test_set_active_target_switches_and_clears_state(self):
         api.pipeline_state["error"] = "leftover from the previous target"

@@ -220,6 +220,23 @@ def _guess_placeholder_value(field_type, name=None, field_id=None, placeholder=N
     return _TYPE_PLACEHOLDERS.get((field_type or "").lower(), "test")
 
 
+def _dismiss_pre_login_dialogs(page, target):
+    """
+    Best-effort click-through for TargetProfile.pre_login_dismiss_selectors,
+    in order - Juice Shop's cookie-consent banner and welcome modal both
+    cover the login form on first load (verified live 2026-12-03); empty
+    for Mattermost/NaViQ, so this is a no-op for them. A selector that
+    doesn't match (already dismissed, or a target with none at all) is
+    skipped, same "one uncooperative element shouldn't stop the rest"
+    pattern as _fill_sibling_fields().
+    """
+    for selector in target.pre_login_dismiss_selectors:
+        try:
+            page.locator(selector).click(timeout=2000)
+        except Exception:
+            continue
+
+
 def _wait_for_login_redirect(page, login_path, timeout_ms=15000, poll_interval_ms=200):
     """
     Confirms a post-login redirect by polling page.url directly - the same
@@ -271,6 +288,7 @@ def _login(page, target=None):
     """
     target = target or MATTERMOST
     page.goto(target.login_url, wait_until="domcontentloaded")
+    _dismiss_pre_login_dialogs(page, target)
 
     login_selector = find_working_selector(page, target.login_id_selectors, timeout=30000)
     password_selector = find_working_selector(page, target.password_selectors, timeout=10000)

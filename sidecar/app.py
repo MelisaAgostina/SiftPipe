@@ -2,6 +2,7 @@ import os
 
 from docker_ops import (
     compose_down_services,
+    compose_recreate_service,
     compose_restart_service,
     compose_up_services,
     delete_host_file,
@@ -59,6 +60,24 @@ def naviq_reset():
     delete_host_file(db_path)
     compose_restart_service(repo_root, compose_files, service)
     return {"status": "reset", "target": "naviq"}
+
+
+@app.post("/juiceshop/reset")
+def juiceshop_reset():
+    """
+    Recreates the juiceshop container (--force-recreate, not restart - its
+    state lives only in its own container layer, no bind-mounted volume by
+    production-safety design, so a plain restart would keep stale state).
+    --profile juiceshop is required: compose won't manage a profile-gated
+    service without it. No volume wipe step at all, unlike mattermost/naviq
+    - there is nothing bind-mounted to wipe.
+    """
+    repo_root = _env("SIDECAR_REPO_ROOT")
+    compose_files = _env_list("JUICESHOP_COMPOSE_FILES")
+    service = _env("JUICESHOP_COMPOSE_SERVICE")
+
+    compose_recreate_service(repo_root, compose_files, service, profile="juiceshop")
+    return {"status": "reset", "target": "juiceshop"}
 
 
 @app.post("/siftpipe/reset-history")

@@ -944,6 +944,58 @@ class TestLoginWithoutAuthenticatedSelectors(unittest.TestCase):
         di._login(page, target)  # crashed before the fix: ", ".join([]) -> invalid "" CSS selector
 
 
+class _RecordingDismissLocator:
+    """Minimal double for page.locator(selector) used only by
+    TestDismissPreLoginDialogs below - deliberately not reusing the shared
+    FakePage/FakeLocator above, which hard-codes a single generic
+    FakeLocator with no per-selector behavior (every existing test relies
+    on that genericness for the submit-button fallback path)."""
+
+    def __init__(self, page, selector):
+        self._page = page
+        self._selector = selector
+
+    def click(self, timeout=None):
+        if self._selector not in self._page.present_selectors:
+            raise di.PlaywrightTimeoutError(f"no element matching {self._selector!r}")
+        self._page.clicked.append(self._selector)
+
+
+class _DismissFakePage:
+    def __init__(self, present_selectors=()):
+        self.present_selectors = set(present_selectors)
+        self.clicked = []
+
+    def locator(self, selector):
+        return _RecordingDismissLocator(self, selector)
+
+
+class TestDismissPreLoginDialogs(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_dismiss_pre_login_dialogs() - best-effort
+    click-through for TargetProfile.pre_login_dismiss_selectors (Juice
+    Shop's cookie-consent banner + welcome modal; empty tuple for Mattermost/
+    NaViQ, so this is a no-op for them - verified live 2026-12-03).
+    """
+
+    def test_empty_selectors_is_a_no_op(self):
+        page = _DismissFakePage(present_selectors=())
+        di._dismiss_pre_login_dialogs(page, dataclasses.replace(di.MATTERMOST, pre_login_dismiss_selectors=()))
+        self.assertEqual(page.clicked, [])
+
+    def test_clicks_each_present_selector_in_order(self):
+        page = _DismissFakePage(present_selectors=("a", "b"))
+        target = dataclasses.replace(di.MATTERMOST, pre_login_dismiss_selectors=("a", "b"))
+        di._dismiss_pre_login_dialogs(page, target)
+        self.assertEqual(page.clicked, ["a", "b"])
+
+    def test_a_missing_dialog_does_not_stop_the_others(self):
+        page = _DismissFakePage(present_selectors=("b",))  # "a" never appears
+        target = dataclasses.replace(di.MATTERMOST, pre_login_dismiss_selectors=("a", "b"))
+        di._dismiss_pre_login_dialogs(page, target)  # must not raise
+        self.assertEqual(page.clicked, ["b"])
+
+
 class _FakeUrl:
     """Minimal double for _wait_for_login_redirect()'s own unit tests - a
     mutable `.url` plus a `wait_for_timeout` that counts its own calls, so a

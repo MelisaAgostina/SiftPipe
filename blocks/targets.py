@@ -86,6 +86,17 @@ class TargetProfile:
     # denylisted path can never become reachable by being "prioritized".
     # Defaults to empty: no behavior change for a target that doesn't set it.
     crawl_priority_paths: tuple = ()
+    # CSS selectors for pre-login overlay dialogs (cookie consent, a welcome
+    # banner, ...) that B4/B7 should click-dismiss, in this order, before
+    # ever touching the login form - verified live against Juice Shop
+    # v20.5.0 (2026-12-03): both a cookie-consent banner
+    # ("a.cc-dismiss") and a "Welcome to OWASP Juice Shop!" modal
+    # ("button[aria-label='Close Welcome Banner']") cover the login form on
+    # first load, before Mattermost/NaViQ have anything analogous. Best-
+    # effort at the call site: a selector that doesn't match (dialog already
+    # dismissed, or a target that doesn't have one) is skipped, never an
+    # error. Defaults to empty - no behavior change for Mattermost/NaViQ.
+    pre_login_dismiss_selectors: tuple = ()
 
     @property
     def base_url(self) -> str:
@@ -280,7 +291,88 @@ NAVIQ = TargetProfile(
     crawl_priority_paths=("/navitools/",),
 )
 
-TARGETS = {p.name: p for p in (MATTERMOST, NAVIQ)}
+# Third target (measurement-against-answer-key use case, not a
+# generalization claim the way NaViQ was - see benchmarks/juiceshop/).
+# Deliberately hidden from TARGETS (built below) unless JUICESHOP_ENABLED is
+# exactly "true", so a deploy of main that forgets to set it never shows a
+# target whose container isn't even running - see _build_targets().
+#
+# login_path is "/#/login", not "/login": Juice Shop is an Angular SPA using
+# hash-based routing (confirmed live 2026-12-03 against v20.5.0 -
+# http://127.0.0.1:3000/#/login is the real login URL). The existing
+# "target.login_path not in page.url" authenticated-check (blocks/
+# dynamic_analysis.py's _still_authenticated(), blocks/dynamic_injector.py's
+# _login()) is a plain substring test, so this works unchanged: after a real
+# login the URL becomes .../#/search (verified live), which doesn't contain
+# "/#/login".
+#
+# Selectors (input#email, input#password, button#loginButton) read directly
+# off the live DOM (2026-12-03), not guessed from memory. authenticated_
+# selectors is left empty: both B4 and B7 already replaced their per-target
+# DOM check with the URL-based one above (see NAVIQ's own comment on this -
+# the field is unused dead code there too), and leaving it empty here is
+# more honest than inventing a selector this session didn't actually verify
+# as a reliable "definitely logged in" signal.
+JUICESHOP = TargetProfile(
+    name="juiceshop",
+    display_name="Juice Shop",
+    stack_label="OWASP Juice Shop v20.5.0 · Docker (network-isolated)",
+    base_url_env="JUICESHOP_URL",
+    base_url_default="http://127.0.0.1:3000",
+    login_path="/#/login",
+    login_id_selectors=["input#email"],
+    password_selectors=["input#password"],
+    submit_selectors=["button#loginButton"],
+    username_env="JUICESHOP_EMAIL",
+    username_default="siftpipe_test@example.local",
+    password_env="JUICESHOP_PASSWORD",
+    password_default="",
+    authenticated_selectors=[],
+    # Reset = recreate the container (blocks/environment.py::
+    # juiceshop_fresh_reset) - sidecar-only by design, never a bare local-
+    # dev mode, since Juice Shop's safety properties (juiceshop-net,
+    # internal:true) only exist inside the containerized stack.
+    supports_fresh_reset=True,
+    extra_denylist=[],
+    # Sanitized-copy-only, per the production-safety correction (2026-12-03):
+    # this must point at the sanitized output scripts/juiceshop_sanitize_
+    # source.py produces, never the raw juiceshop-src/ submodule checkout -
+    # not yet built (Phase 3), so this is a placeholder path until then.
+    source_dir="benchmarks/juiceshop/sanitized-src",
+    source_extensions=(".ts",),
+    source_exclude_dirs=frozenset({"node_modules", ".git"}),
+    source_relevant_dirs=None,
+    source_exclude_file_suffixes=frozenset({".spec.ts"}),
+    # Verified live 2026-12-03: a cookie-consent banner ("a.cc-dismiss") and
+    # a "Welcome to OWASP Juice Shop!" modal (Close Welcome Banner button)
+    # both cover the page on first load. Dismissed in this order - welcome
+    # banner first, then cookie consent - matching what was confirmed
+    # working live; see TargetProfile.pre_login_dismiss_selectors above.
+    pre_login_dismiss_selectors=("button[aria-label='Close Welcome Banner']", "a.cc-dismiss"),
+)
+
+
+def _build_targets(juiceshop_enabled=None):
+    """
+    The TARGETS dict every caller uses - including api.py's own
+    TARGETS.values() (the UI's "available targets" listing reads that
+    directly, not get_target()), which is why Juice Shop's visibility has
+    to be decided here, not inside get_target() alone.
+
+    juiceshop_enabled=None reads JUICESHOP_ENABLED from the environment
+    (the real behavior, used by the module-level TARGETS assignment below).
+    Passing True/False directly is what tests use instead of reloading this
+    module to flip the env var before import time runs.
+    """
+    if juiceshop_enabled is None:
+        juiceshop_enabled = os.getenv("JUICESHOP_ENABLED", "false").strip().lower() == "true"
+    profiles = [MATTERMOST, NAVIQ]
+    if juiceshop_enabled:
+        profiles.append(JUICESHOP)
+    return {p.name: p for p in profiles}
+
+
+TARGETS = _build_targets()
 DEFAULT_TARGET = "mattermost"
 
 
