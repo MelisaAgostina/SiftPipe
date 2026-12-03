@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from urllib.parse import urlsplit
 
 from anthropic import Anthropic
 
@@ -209,25 +210,64 @@ def _recurring_field_ids(dynamic_targets):
     return {fid for fid, pages in pages_by_field.items() if len(pages) >= _RECURRING_FIELD_MIN_PAGES}
 
 
-def find_related_static_findings(dynamic_target, static_findings, recurring_field_ids=frozenset()):
+def _url_keyword_text(value):
+    """The part of a URL worth taking keywords from: its path and query. The
+    scheme, host and port are the same for every page of a target, so they
+    say nothing about any one page - real bug found live on NaViQ: "http" from
+    every page URL matched the open-redirect finding's "HTTP_REFERER", tagging
+    every field on every page (account settings included) as CWE-601.
+    Relative URLs and non-URL values (e.g. "unknown") come back unchanged."""
+    parts = urlsplit(str(value))
+    if not parts.scheme or not parts.netloc:
+        return str(value)
+    return parts.path + (f"?{parts.query}" if parts.query else "")
+
+
+def _target_keywords(dynamic_target, include_own_field=True):
+    """Every keyword a dynamic target offers for matching. Shared by the matcher
+    and _generic_target_keywords() so both see exactly the same words.
+    include_own_field=False leaves out the field's own id/name - used for
+    layout fields, see _recurring_field_ids()."""
+    values = [dynamic_target.get("field_type")]
+    if include_own_field:
+        values += [dynamic_target.get("field_id"), dynamic_target.get("field_name")]
+    values += [_url_keyword_text(v) for v in (dynamic_target.get("page_url"), dynamic_target.get("action")) if v]
+
+    keywords = set()
+    for value in values:
+        if value:
+            keywords.update(normalize_text(value).split())
+    return keywords
+
+
+def _generic_target_keywords(dynamic_targets):
+    """Keywords found in more than max(2, half) of the crawled targets - the
+    page-side mirror of the static-side filter in find_related_static_findings()
+    (same "more than half, floor of 2" rule). A word on most crawled pages
+    describes the site, not a page. Real bug found live on NaViQ: "navitools"
+    is in most URLs (every tool page lives under /navitools/), and in exactly
+    as many static findings as the static-side cutoff allows, so every tool
+    page was tagged with navitools/views.py's CWE-639 finding."""
+    counts = {}
+    for target in dynamic_targets:
+        for kw in _target_keywords(target):
+            counts[kw] = counts.get(kw, 0) + 1
+    threshold = max(2, len(dynamic_targets) // 2)
+    return {kw for kw, n in counts.items() if n > threshold}
+
+
+def find_related_static_findings(
+    dynamic_target, static_findings, recurring_field_ids=frozenset(), generic_target_keywords=frozenset()
+):
     if not static_findings:
         return []
 
     # A layout field (see _recurring_field_ids()) contributes no keywords of
     # its own - only its page_url/action/type, which still say something about
-    # where this particular instance lives.
+    # where this particular instance lives. Keywords common across the crawled
+    # pages (see _generic_target_keywords()) are dropped for the same reason.
     is_recurring = dynamic_target.get("field_id") in recurring_field_ids
-    own_values = [] if is_recurring else [dynamic_target.get("field_id"), dynamic_target.get("field_name")]
-
-    keywords = set()
-    for value in [
-        *own_values,
-        dynamic_target.get("field_type"),
-        dynamic_target.get("page_url"),
-        dynamic_target.get("action"),
-    ]:
-        if value:
-            keywords.update(normalize_text(value).split())
+    keywords = _target_keywords(dynamic_target, include_own_field=not is_recurring) - set(generic_target_keywords)
 
     # Drop keywords too common across the corpus to carry any discriminating
     # signal, before matching - see _keyword_document_frequency(). Still an
@@ -431,10 +471,13 @@ def generate_payloads(client=None, target_profile=None):
     # Computed over every crawled target, not just the 20 that get payloads:
     # recurrence is a property of the site, and the full list sees more of it.
     recurring_field_ids = _recurring_field_ids(dynamic_targets)
+    generic_target_keywords = _generic_target_keywords(dynamic_targets)
 
     payload_outputs = []
     for dynamic_target in dynamic_targets[:20]:
-        related_findings = find_related_static_findings(dynamic_target, static_findings, recurring_field_ids)
+        related_findings = find_related_static_findings(
+            dynamic_target, static_findings, recurring_field_ids, generic_target_keywords
+        )
         prompt = build_prompt(dynamic_target, related_findings, static_findings)
         llm_result = ask_llm(prompt, client)
 

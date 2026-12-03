@@ -456,6 +456,113 @@ class TestFindRelatedStaticFindings(unittest.TestCase):
 
         self.assertEqual(gp.find_related_static_findings(dynamic_target, static_findings), [])
 
+    def test_url_scheme_and_host_do_not_drive_a_match(self):
+        """
+        Third layer, found live on NaViQ: "http" is in every page URL, and the
+        open-redirect finding's description says "HTTP_REFERER" - so every
+        field on every page (account settings' first name included) was tagged
+        CWE-601. The scheme, host and port say nothing about which page a
+        field is on, so they never become keywords.
+        """
+        dynamic_target = {
+            "field_id": "id_first_name",
+            "field_name": "first_name",
+            "field_type": "text",
+            "page_url": "http://127.0.0.1:8001/account/settings/",
+            "action": "http://127.0.0.1:8001/account/settings/",
+        }
+        static_findings = [
+            {"file": "contact/views.py", "vulnerability": "Open Redirect via Unvalidated HTTP_REFERER"},
+            {"file": "app/a.py", "vulnerability": "Unrelated A"},
+            {"file": "app/b.py", "vulnerability": "Unrelated B"},
+            {"file": "app/c.py", "vulnerability": "Unrelated C"},
+        ]
+
+        self.assertEqual(gp.find_related_static_findings(dynamic_target, static_findings), [])
+
+    def test_a_relative_form_action_still_matches(self):
+        """The path of a URL is kept - a contact form posting to /contact/send/
+        is genuinely related to contact/views.py."""
+        dynamic_target = {
+            "field_id": "unknown",
+            "field_name": "email",
+            "field_type": None,
+            "page_url": "http://127.0.0.1:8001/navitools/history/",
+            "action": "/contact/send/",
+        }
+        static_findings = [
+            {"file": "contact/views.py", "vulnerability": "Open Redirect"},
+            {"file": "app/a.py", "vulnerability": "Unrelated A"},
+            {"file": "app/b.py", "vulnerability": "Unrelated B"},
+        ]
+
+        matches = gp.find_related_static_findings(dynamic_target, static_findings)
+
+        self.assertEqual([m["file"] for m in matches], ["contact/views.py"])
+
+    def test_a_keyword_common_across_crawled_pages_does_not_drive_a_match(self):
+        """
+        Same live NaViQ run: "navitools" is in most crawled URLs (every tool
+        page), and in exactly as many static findings as the static-side cutoff
+        allows - so every tool page was tagged with navitools/views.py's
+        CWE-639. A keyword common across the crawled targets is as uninformative
+        as one common across the findings - see _generic_target_keywords().
+        """
+        dynamic_target = {
+            "field_id": "id_context",
+            "field_name": "context",
+            "field_type": "textarea",
+            "page_url": "http://127.0.0.1:8001/navitools/doctor/",
+            "action": "http://127.0.0.1:8001/navitools/doctor/",
+        }
+        static_findings = [
+            {"file": "navitools/views.py", "vulnerability": "IDOR", "cwe_id": "CWE-639"},
+            {"file": "app/a.py", "vulnerability": "Unrelated A"},
+            {"file": "app/b.py", "vulnerability": "Unrelated B"},
+        ]
+
+        matches = gp.find_related_static_findings(
+            dynamic_target, static_findings, generic_target_keywords={"navitools"}
+        )
+
+        self.assertEqual(matches, [])
+
+
+class TestUrlKeywordText(unittest.TestCase):
+    def test_absolute_url_keeps_only_path_and_query(self):
+        self.assertEqual(
+            gp._url_keyword_text("http://127.0.0.1:8001/account/settings/?tab=1"), "/account/settings/?tab=1"
+        )
+
+    def test_relative_url_is_unchanged(self):
+        self.assertEqual(gp._url_keyword_text("/contact/send/"), "/contact/send/")
+
+    def test_non_url_value_is_unchanged(self):
+        self.assertEqual(gp._url_keyword_text("unknown"), "unknown")
+
+
+class TestGenericTargetKeywords(unittest.TestCase):
+    @staticmethod
+    def _target(page_url, field_id="f"):
+        return {"field_id": field_id, "field_name": None, "field_type": None, "page_url": page_url, "action": None}
+
+    def test_keyword_in_more_than_half_the_targets_is_generic(self):
+        targets = [self._target(f"http://x/navitools/{t}/") for t in ("a", "b", "c")]
+        targets.append(self._target("http://x/account/settings/"))
+        targets.append(self._target("http://x/blog/"))
+
+        generic = gp._generic_target_keywords(targets)
+
+        self.assertIn("navitools", generic)
+        self.assertNotIn("account", generic)
+
+    def test_small_target_sets_use_a_floor_of_two(self):
+        """Same floor as the static side: with 2 targets, "more than half" would
+        make every shared word generic - that's a coincidence of a tiny sample,
+        not a structural pattern."""
+        targets = [self._target("http://x/navitools/a/"), self._target("http://x/navitools/b/")]
+        self.assertEqual(gp._generic_target_keywords(targets), set())
+
 
 class TestRecurringFieldIds(unittest.TestCase):
     @staticmethod
@@ -609,6 +716,30 @@ class TestGeneratePayloads(unittest.TestCase):
         output = gp.generate_payloads(client=object())
 
         self.assertEqual(len(output["payloads"]), 3)
+        self.assertTrue(all(item["cwe_id"] is None for item in output["payloads"]))
+
+    @patch.object(gp, "ask_llm")
+    def test_a_section_prefix_shared_by_most_pages_is_not_used_to_tag_them(self, mock_ask_llm):
+        """End to end: generate_payloads() itself must work out which keywords
+        are common across the crawled targets and pass that into the matcher."""
+        with open("results/mattermost_attack_surface.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "forms": [],
+                    "inputs": [
+                        {"id": f"field_{t}", "type": "text", "page_url": f"http://x/navitools/{t}/"}
+                        for t in ("doctor", "fixer", "advisor")
+                    ],
+                    "endpoints": [],
+                },
+                f,
+            )
+        with open("results/mattermost_B3_static.json", "w", encoding="utf-8") as f:
+            json.dump({"findings": [{"file": "navitools/views.py", "vulnerability": "IDOR", "cwe_id": "CWE-639"}]}, f)
+        mock_ask_llm.return_value = {"payloads": ["x"], "rationale": "test"}
+
+        output = gp.generate_payloads(client=object())
+
         self.assertTrue(all(item["cwe_id"] is None for item in output["payloads"]))
 
     @patch.object(gp, "ask_llm")
