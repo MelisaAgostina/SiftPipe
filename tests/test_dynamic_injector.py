@@ -251,7 +251,8 @@ class FakeChromium:
     def __init__(self, page):
         self._page = page
 
-    def launch(self, headless=False):
+    def launch(self, headless=False, args=None):
+        self.last_launch_args = args
         return FakeBrowser(self._page)
 
 
@@ -968,6 +969,149 @@ class _DismissFakePage:
 
     def locator(self, selector):
         return _RecordingDismissLocator(self, selector)
+
+
+class _FakeRoute:
+    """Minimal double for Playwright's Route object - just enough for
+    _restrict_context_to_target_origin()'s own unit tests."""
+
+    def __init__(self, url):
+        self.request = type("_Req", (), {"url": url})()
+        self.continued = False
+        self.aborted = False
+
+    def continue_(self):
+        self.continued = True
+
+    def abort(self):
+        self.aborted = True
+
+
+class _FakeContext:
+    """Minimal double for a Playwright BrowserContext - records the handler
+    passed to .route() so a test can drive it directly against fake routes,
+    without needing a real browser."""
+
+    def __init__(self):
+        self.routed_pattern = None
+        self.handler = None
+
+    def route(self, pattern, handler):
+        self.routed_pattern = pattern
+        self.handler = handler
+
+
+class TestChromiumLaunchArgsForTargetOrigin(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_chromium_launch_args() - the real fix for a
+    gap _restrict_context_to_target_origin() (context.route()) alone left
+    open, found live 2026-12-03: Juice Shop's own "/redirect?to=..." link is
+    a same-origin request that responds with a server-side redirect to an
+    external site - Playwright's context.route() does not re-invoke the
+    handler for that redirect's main-frame navigation the way it does for
+    ordinary subresource requests, so the browser's top-level navigation
+    reached the external site anyway even with routing active. DNS-level
+    blocking (--host-resolver-rules) stops the TCP connection itself before
+    Chromium can navigate anywhere, catching navigations and subresources
+    alike - confirmed live against this exact redirect, and confirmed the
+    target's own hostname stays reachable.
+    """
+
+    def test_no_args_when_the_target_does_not_opt_in(self):
+        self.assertEqual(di._chromium_launch_args(di.MATTERMOST), [])
+
+    def test_maps_everything_to_a_dead_address_except_the_targets_own_host(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        args = di._chromium_launch_args(target)
+        self.assertEqual(len(args), 1)
+        self.assertIn("--host-resolver-rules=", args[0])
+        self.assertIn("MAP * 0.0.0.0", args[0])
+        self.assertIn("EXCLUDE juiceshop", args[0])
+
+    def test_uses_the_real_hostname_not_a_hardcoded_one(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://some-other-host:9000",
+            restrict_browser_to_own_origin=True,
+        )
+        args = di._chromium_launch_args(target)
+        self.assertIn("EXCLUDE some-other-host", args[0])
+
+
+class TestRestrictContextToTargetOrigin(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_restrict_context_to_target_origin() -
+    security-review mitigation (2026-12-03): when TargetProfile.
+    restrict_browser_to_own_origin is set (Juice Shop only), every request
+    a context makes that isn't same-origin with the target gets aborted,
+    so the browser attacking a deliberately vulnerable target can never
+    reach the sidecar or any other internal host, regardless of what that
+    target's pages try to load or redirect to. False/empty for Mattermost/
+    NaViQ, so this must be a complete no-op for them.
+    """
+
+    def test_no_op_when_the_target_does_not_opt_in(self):
+        context = _FakeContext()
+        di._restrict_context_to_target_origin(context, di.MATTERMOST)
+        self.assertIsNone(context.handler)
+
+    def test_registers_a_route_handler_when_opted_in(self):
+        context = _FakeContext()
+        target = dataclasses.replace(di.MATTERMOST, restrict_browser_to_own_origin=True)
+        di._restrict_context_to_target_origin(context, target)
+        self.assertIsNotNone(context.handler)
+        self.assertEqual(context.routed_pattern, "**/*")
+
+    def test_same_origin_request_is_allowed_through(self):
+        context = _FakeContext()
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        di._restrict_context_to_target_origin(context, target)
+        route = _FakeRoute("http://juiceshop:3000/#/login")
+        context.handler(route)
+        self.assertTrue(route.continued)
+        self.assertFalse(route.aborted)
+
+    def test_cross_origin_request_is_aborted(self):
+        context = _FakeContext()
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        di._restrict_context_to_target_origin(context, target)
+        route = _FakeRoute("http://sidecar:8080/juiceshop/reset")
+        context.handler(route)
+        self.assertTrue(route.aborted)
+        self.assertFalse(route.continued)
+
+    def test_redirect_style_external_link_is_also_aborted(self):
+        # Real gap seen live against Juice Shop (2026-12-03): its own
+        # "/redirect?to=..." link sends the browser to an external
+        # third-party site - this must be blocked the same as any other
+        # cross-origin request, not special-cased as "just a redirect".
+        context = _FakeContext()
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        di._restrict_context_to_target_origin(context, target)
+        route = _FakeRoute("https://github.com/juice-shop/juice-shop")
+        context.handler(route)
+        self.assertTrue(route.aborted)
 
 
 class TestDismissPreLoginDialogs(unittest.TestCase):

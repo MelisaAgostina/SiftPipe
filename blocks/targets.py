@@ -97,6 +97,18 @@ class TargetProfile:
     # dismissed, or a target that doesn't have one) is skipped, never an
     # error. Defaults to empty - no behavior change for Mattermost/NaViQ.
     pre_login_dismiss_selectors: tuple = ()
+    # When True, every Playwright BrowserContext driven against this target
+    # (B4 and B7 alike) aborts any request that isn't same-origin with
+    # base_url - added after an automated security review (2026-12-03):
+    # the browser that attacks a target runs inside siftpipe-api itself,
+    # which also holds the pipeline's own secrets and reach to the sidecar
+    # (control-net). For a deliberately, extensively vulnerable target like
+    # Juice Shop, restricting its browser to "can only ever talk to the
+    # thing it's attacking" is a much stronger property than trying to
+    # enumerate which internal hosts to block by name. Defaults to False -
+    # no behavior change for Mattermost/NaViQ, whose pages may legitimately
+    # load cross-origin assets (fonts, CDN scripts) this would break.
+    restrict_browser_to_own_origin: bool = False
 
     @property
     def base_url(self) -> str:
@@ -349,6 +361,10 @@ JUICESHOP = TargetProfile(
     # banner first, then cookie consent - matching what was confirmed
     # working live; see TargetProfile.pre_login_dismiss_selectors above.
     pre_login_dismiss_selectors=("button[aria-label='Close Welcome Banner']", "a.cc-dismiss"),
+    # Security-review mitigation (2026-12-03): the browser attacking Juice
+    # Shop can only ever reach Juice Shop itself, never the sidecar or any
+    # other internal host - see TargetProfile.restrict_browser_to_own_origin.
+    restrict_browser_to_own_origin=True,
 )
 
 

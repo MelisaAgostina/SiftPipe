@@ -9,7 +9,12 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from blocks.crawler import DEFAULT_MAX_PAGES, GENERIC_DENYLIST, select_action_links, select_links_to_visit
-from blocks.dynamic_injector import _dismiss_pre_login_dialogs, _wait_for_login_redirect
+from blocks.dynamic_injector import (
+    _chromium_launch_args,
+    _dismiss_pre_login_dialogs,
+    _restrict_context_to_target_origin,
+    _wait_for_login_redirect,
+)
 from blocks.mattermost_auth import find_working_selector
 from blocks.targets import MATTERMOST, discovery_evidence_dir
 
@@ -274,8 +279,9 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
     os.makedirs(f"{base}/videos", exist_ok=True)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=PLAYWRIGHT_HEADLESS)
+        browser = p.chromium.launch(headless=PLAYWRIGHT_HEADLESS, args=_chromium_launch_args(target))
         context = browser.new_context(record_video_dir=f"{base}/videos/")
+        _restrict_context_to_target_origin(context, target)
         # Mattermost redirects every first-ever page load to /landing (the
         # "View in Browser" vs. "View in Desktop App" interstitial) unless
         # localStorage already has this flag — set before any Mattermost JS

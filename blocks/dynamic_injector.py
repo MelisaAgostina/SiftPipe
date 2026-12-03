@@ -220,6 +220,61 @@ def _guess_placeholder_value(field_type, name=None, field_id=None, placeholder=N
     return _TYPE_PLACEHOLDERS.get((field_type or "").lower(), "test")
 
 
+def _chromium_launch_args(target):
+    """
+    Extra Chromium launch args for target.restrict_browser_to_own_origin
+    targets (Juice Shop only) - forces every hostname except the target's
+    own to resolve to a dead address (0.0.0.0), so Chromium can never even
+    open a TCP connection to anything else, regardless of request type.
+
+    This is the fix for a real gap _restrict_context_to_target_origin()
+    (context.route()) alone left open, found live 2026-12-03: Juice Shop's
+    own "/redirect?to=..." link is a same-origin request that responds with
+    a server-side redirect to an external site - Playwright's route API
+    does not re-invoke the handler for that redirect's main-frame
+    navigation the way it does for ordinary subresource requests, so a
+    routed-only restriction let the browser's top-level navigation reach
+    the external site anyway. DNS-level blocking catches navigations and
+    subresources alike, since nothing can connect at all once the hostname
+    resolves nowhere - confirmed live against this exact redirect.
+
+    No-op (empty list) for every target that doesn't opt in - no behavior
+    change for Mattermost/NaViQ's browser launches.
+    """
+    if not target.restrict_browser_to_own_origin:
+        return []
+    hostname = urlsplit(target.base_url).hostname or ""
+    return [f"--host-resolver-rules=MAP * 0.0.0.0,EXCLUDE {hostname}"]
+
+
+def _restrict_context_to_target_origin(context, target):
+    """
+    When target.restrict_browser_to_own_origin is set (Juice Shop only -
+    security-review mitigation, 2026-12-03), aborts every request this
+    context makes that isn't same-origin with target.base_url, so the
+    browser attacking a deliberately vulnerable target can never reach the
+    sidecar or any other internal host, regardless of what that target's
+    own pages try to load or redirect to (confirmed live: Juice Shop's own
+    "/redirect?to=..." link sends the browser to an external third-party
+    site - a plain allowlist of "known-sensitive" hosts to block would
+    have to anticipate that too; restricting to "only the thing being
+    attacked" doesn't need to). No-op for every other target (the default,
+    False) - no behavior change for Mattermost/NaViQ, whose pages may
+    legitimately load cross-origin assets (fonts, CDN scripts) this would
+    otherwise break.
+    """
+    if not target.restrict_browser_to_own_origin:
+        return
+
+    def _block_other_origins(route):
+        if is_same_origin(route.request.url, target.base_url):
+            route.continue_()
+        else:
+            route.abort()
+
+    context.route("**/*", _block_other_origins)
+
+
 def _dismiss_pre_login_dialogs(page, target):
     """
     Best-effort click-through for TargetProfile.pre_login_dismiss_selectors,
@@ -734,6 +789,7 @@ def _execute_one(
     }
 
     context = browser.new_context(storage_state=storage_state, record_video_dir=f"{base}/videos/")
+    _restrict_context_to_target_origin(context, target_profile)
     # Same landing-page skip as B4 (blocks/dynamic_analysis.py) — belt-and-suspenders
     # alongside storage_state, in case a Playwright version doesn't carry
     # localStorage over in storage_state.
@@ -856,6 +912,7 @@ def _check_action_link(browser, link_url, pid, target_profile, run_id):
         "error": None,
     }
     context = browser.new_context()
+    _restrict_context_to_target_origin(context, target_profile)
     page = context.new_page()
     try:
         response = page.goto(link_url, wait_until="domcontentloaded", timeout=15000)
@@ -980,13 +1037,14 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
     os.makedirs(f"{base}/videos", exist_ok=True)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=PLAYWRIGHT_HEADLESS)
+        browser = p.chromium.launch(headless=PLAYWRIGHT_HEADLESS, args=_chromium_launch_args(target_profile))
         try:
             # Authenticate once in a throwaway context, then hand its cookies/session
             # to every per-payload context below via storage_state — one login, but
             # each payload still gets its own isolated context (and thus its own
             # video recording), instead of sharing a single context for the whole run.
             login_context = browser.new_context()
+            _restrict_context_to_target_origin(login_context, target_profile)
             login_context.add_init_script("localStorage.setItem('__landingPageSeen__', 'true');")
             login_page = login_context.new_page()
             _login(login_page, target_profile)
