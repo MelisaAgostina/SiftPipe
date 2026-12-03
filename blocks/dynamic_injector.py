@@ -220,6 +220,46 @@ def _guess_placeholder_value(field_type, name=None, field_id=None, placeholder=N
     return _TYPE_PLACEHOLDERS.get((field_type or "").lower(), "test")
 
 
+def _wait_for_login_redirect(page, login_path, timeout_ms=15000, poll_interval_ms=200):
+    """
+    Confirms a post-login redirect by polling page.url directly - the same
+    plain string-containment check _still_authenticated() (blocks/
+    dynamic_analysis.py) already relies on for every target - instead of
+    page.wait_for_url(lambda url: login_path not in url, timeout=...).
+
+    Real gap found live 2026-12-03 against Juice Shop (Angular, hash-based
+    routing): after a genuinely successful login, page.url updated to
+    .../#/search within 0.5s (confirmed by reading page.url directly), but
+    the predicate-based wait_for_url still timed out at 15s regardless.
+    Playwright's wait_for_url waits for a real navigation event (CDP
+    Page.frameNavigated with a committed navigation); a pure client-side
+    hash change via the History API doesn't fire one, even though the URL
+    itself is already correct and readable the whole time. Mattermost and
+    NaViQ both do a real server-redirect-driven navigation, which still
+    fires that event - but polling page.url is exactly equivalent for them
+    too (a login_path substring disappearing from page.url, however it got
+    there), so this is a strictly more general check, not a narrower one.
+    """
+    # Iteration-count-bounded, not time.time()-bounded: page.wait_for_timeout()
+    # is what actually spends the real time, in both directions - a real
+    # Playwright page genuinely sleeps poll_interval_ms per call (so
+    # max_polls * poll_interval_ms is still the real timeout budget), while
+    # a test double whose wait_for_timeout() is a no-op finishes every
+    # iteration instantly instead of this function itself spinning on
+    # time.time() for the full real timeout_ms regardless of what the page
+    # double does. Gating on time.time() here directly caused a real
+    # regression found live: 28 existing tests (none of which cared how
+    # _login()'s url settles) each burned a genuine 15 real seconds before
+    # this was fixed.
+    max_polls = max(1, timeout_ms // poll_interval_ms)
+    for attempt in range(max_polls + 1):
+        if login_path not in page.url:
+            return
+        if attempt < max_polls:
+            page.wait_for_timeout(poll_interval_ms)
+    raise PlaywrightTimeoutError(f"Still on {login_path} {timeout_ms // 1000}s after submitting the login form")
+
+
 def _login(page, target=None):
     """
     Authenticate into `target` (a blocks.targets.TargetProfile; defaults to
@@ -258,8 +298,11 @@ def _login(page, target=None):
     # discover_target.py: a real session redirects away from login_path
     # regardless of page layout, so no per-target DOM selector is needed.
     # Replaces the old target.authenticated_selectors wait, which crashed
-    # for any discovered target — that field is always empty.
-    page.wait_for_url(lambda url: target.login_path not in url, timeout=15000)
+    # for any discovered target — that field is always empty. Polls page.url
+    # directly (_wait_for_login_redirect) rather than Playwright's
+    # predicate-based wait_for_url, which can miss a pure client-side
+    # hash-route change (see that function's docstring).
+    _wait_for_login_redirect(page, target.login_path, timeout_ms=15000)
     print("[B7] Login successful.")
 
 

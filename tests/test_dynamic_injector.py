@@ -150,12 +150,24 @@ class FakePage:
     this dict, matching every existing caller that never redirects.
     """
 
+    # Default landing page for Mattermost's own login URL: most tests in
+    # this file use _login() purely as unavoidable setup overhead before
+    # testing something else (payload execution, detection rules, ...) and
+    # never cared how login's URL settles - the old page.wait_for_url()
+    # stub was a complete no-op, so they got that behavior for free. The
+    # real check that replaced it (_wait_for_login_redirect, blocks/
+    # dynamic_injector.py) actually reads page.url, so a fake whose url
+    # never leaves the login page now has to say so - this default means
+    # most tests still don't have to. A caller's own goto_final_urls entry
+    # for this exact URL overrides it.
+    _DEFAULT_GOTO_FINAL_URLS = {di.MATTERMOST.login_url: f"{di.MATTERMOST.base_url}/channels/town-square"}
+
     def __init__(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None):
         self._responses = responses
         self._call_idx = 0
         self.keyboard = FakeKeyboard()
         self._goto_statuses = goto_statuses or {}
-        self._goto_final_urls = goto_final_urls or {}
+        self._goto_final_urls = {**self._DEFAULT_GOTO_FINAL_URLS, **(goto_final_urls or {})}
         self._goto_errors = goto_errors or {}
         self.url = ""
         self.last_filled = ""
@@ -930,6 +942,134 @@ class TestLoginWithoutAuthenticatedSelectors(unittest.TestCase):
         page = FakePage(responses=[])
 
         di._login(page, target)  # crashed before the fix: ", ".join([]) -> invalid "" CSS selector
+
+
+class _FakeUrl:
+    """Minimal double for _wait_for_login_redirect()'s own unit tests - a
+    mutable `.url` plus a `wait_for_timeout` that counts its own calls, so a
+    test can say "the URL changes after N polls" without needing a real
+    Playwright page at all."""
+
+    def __init__(self, start_url, redirect_after_polls=None, redirect_url=None):
+        self.url = start_url
+        self._redirect_after_polls = redirect_after_polls
+        self._redirect_url = redirect_url
+        self.poll_count = 0
+
+    def wait_for_timeout(self, ms):
+        self.poll_count += 1
+        if self._redirect_after_polls is not None and self.poll_count >= self._redirect_after_polls:
+            self.url = self._redirect_url
+
+
+class TestWaitForLoginRedirect(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_wait_for_login_redirect() - real gap found
+    live 2026-12-03 against Juice Shop (Angular/hash routing): after a
+    successful login, page.url updated to .../#/search within 0.5s, but the
+    old page.wait_for_url(lambda url: target.login_path not in url,
+    timeout=...) still timed out at 15s - Playwright's predicate-based
+    wait_for_url waits for a real navigation event, which a pure
+    client-side hash change never fires, even though page.url is already
+    correct and readable. This polls page.url directly instead - the same
+    plain string-containment signal _still_authenticated() (blocks/
+    dynamic_analysis.py) already uses successfully for every target.
+    """
+
+    def test_returns_immediately_if_already_past_login(self):
+        page = _FakeUrl(start_url="http://x/dashboard")
+        di._wait_for_login_redirect(page, login_path="/login", timeout_ms=1000)
+        self.assertEqual(page.poll_count, 0)
+
+    def test_returns_once_the_url_changes_after_some_polls(self):
+        page = _FakeUrl(start_url="http://x/login", redirect_after_polls=3, redirect_url="http://x/dashboard")
+        di._wait_for_login_redirect(page, login_path="/login", timeout_ms=5000, poll_interval_ms=1)
+        self.assertEqual(page.url, "http://x/dashboard")
+        self.assertGreaterEqual(page.poll_count, 3)
+
+    def test_raises_if_the_url_never_changes(self):
+        page = _FakeUrl(start_url="http://x/login")  # never redirects
+        with self.assertRaises(di.PlaywrightTimeoutError):
+            di._wait_for_login_redirect(page, login_path="/login", timeout_ms=20, poll_interval_ms=5)
+
+    def test_hash_route_substring_works_the_same_way(self):
+        # The exact shape confirmed live against Juice Shop: login_path is
+        # "/#/login", and the post-login URL is "http://x/#/search" - a
+        # plain substring check handles this with no special hash-routing
+        # logic of its own, same as _still_authenticated() already relies
+        # on for every target.
+        page = _FakeUrl(start_url="http://x/#/login", redirect_after_polls=1, redirect_url="http://x/#/search")
+        di._wait_for_login_redirect(page, login_path="/#/login", timeout_ms=5000, poll_interval_ms=1)
+        self.assertEqual(page.url, "http://x/#/search")
+
+
+class TestLoginRedirectRegressionAcrossTargets(unittest.TestCase):
+    """
+    Regression coverage for the wait_for_url -> _wait_for_login_redirect
+    switch, run against Mattermost's and NaViQ's real profiles (not just
+    Juice Shop's) - the point of this class per the approved fix: prove the
+    polling replacement still works for a plain server-driven redirect
+    (Mattermost/NaViQ), not only the hash-route case it was built for.
+    """
+
+    class _FakePageWithDeferredRedirect(FakePage):
+        """FakePage whose .url flips to `redirect_url` once wait_for_timeout
+        has been called `delay_polls` times - models the SPA-style "URL
+        changes without a Playwright navigation event" case generically,
+        so the same test shape works for every target's login_path."""
+
+        def __init__(self, *args, redirect_url, delay_polls=1, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._redirect_url = redirect_url
+            self._delay_polls = delay_polls
+            self._poll_count = 0
+
+        def wait_for_timeout(self, ms):
+            self._poll_count += 1
+            if self._poll_count >= self._delay_polls:
+                self.url = self._redirect_url
+
+    def _run_login(self, target, post_login_url):
+        page = self._FakePageWithDeferredRedirect(responses=[], redirect_url=post_login_url)
+        di._login(page, target)
+        return page
+
+    def test_mattermost_login_still_succeeds(self):
+        page = self._run_login(di.MATTERMOST, post_login_url="http://localhost:8065/channels/town-square")
+        self.assertNotIn(di.MATTERMOST.login_path, page.url)
+
+    def test_naviq_login_still_succeeds(self):
+        from blocks.targets import NAVIQ
+
+        page = self._run_login(NAVIQ, post_login_url="http://127.0.0.1:8001/navitools/")
+        self.assertNotIn(NAVIQ.login_path, page.url)
+
+    def test_juiceshop_login_still_succeeds(self):
+        from blocks.targets import JUICESHOP
+
+        page = self._run_login(JUICESHOP, post_login_url="http://127.0.0.1:3000/#/search")
+        self.assertNotIn(JUICESHOP.login_path, page.url)
+
+    def test_a_login_that_never_redirects_still_raises(self):
+        # NaViQ, not Mattermost: FakePage's own default goto_final_urls
+        # (above) only redirects Mattermost's login URL for every OTHER
+        # test's convenience - using NaViQ here means this test's own
+        # "never redirects" setup (delay_polls far beyond what the short
+        # timeout below allows) isn't pre-empted by that default, so this
+        # genuinely exercises the "still stuck on the login page" path.
+        from blocks.targets import NAVIQ
+
+        page = self._FakePageWithDeferredRedirect(
+            responses=[], redirect_url="http://127.0.0.1:8001/navitools/", delay_polls=10**6
+        )
+        original = di._wait_for_login_redirect
+        with patch.object(
+            di,
+            "_wait_for_login_redirect",
+            side_effect=lambda p, login_path, **kw: original(p, login_path, timeout_ms=20, poll_interval_ms=1),
+        ):
+            with self.assertRaises(di.PlaywrightTimeoutError):
+                di._login(page, NAVIQ)
 
 
 class TestBuildSelector(unittest.TestCase):

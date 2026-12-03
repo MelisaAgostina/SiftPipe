@@ -9,6 +9,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from blocks.crawler import DEFAULT_MAX_PAGES, GENERIC_DENYLIST, select_action_links, select_links_to_visit
+from blocks.dynamic_injector import _wait_for_login_redirect
 from blocks.mattermost_auth import find_working_selector
 from blocks.targets import MATTERMOST, discovery_evidence_dir
 
@@ -353,8 +354,13 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                 # is always empty (discover_target.py never guesses it, since it
                 # already uses this same URL check for its own success test),
                 # and joining an empty list produced an invalid "" CSS selector.
+                # Polls page.url directly (_wait_for_login_redirect,
+                # blocks/dynamic_injector.py) rather than Playwright's
+                # predicate-based wait_for_url, which can miss a pure
+                # client-side hash-route change - see that function's
+                # docstring for the live-verified Juice Shop gap this closes.
                 try:
-                    page.wait_for_url(lambda url: target.login_path not in url, timeout=LOGIN_REDIRECT_TIMEOUT_MS)
+                    _wait_for_login_redirect(page, target.login_path, timeout_ms=LOGIN_REDIRECT_TIMEOUT_MS)
                 except PlaywrightTimeoutError as timeout_error:
                     raise Exception(
                         _login_stuck_message(target.login_path, LOGIN_REDIRECT_TIMEOUT_MS, timeout_error)
