@@ -167,7 +167,7 @@ class TestStopNaviqServer(unittest.TestCase):
         mock_process.terminate.assert_not_called()
 
 
-SIDECAR_ENV = {"SIDECAR_URL": "http://sidecar:8080"}
+SIDECAR_ENV = {"SIDECAR_URL": "http://sidecar:8080", "SIDECAR_SHARED_SECRET": "test-shared-secret"}
 
 
 def _without_sidecar_env():
@@ -191,14 +191,31 @@ class TestSidecarUrl(unittest.TestCase):
 
 
 class TestSidecarPost(unittest.TestCase):
-    def test_posts_to_the_fixed_endpoint_with_a_timeout(self):
+    def test_posts_to_the_fixed_endpoint_with_a_timeout_and_the_shared_secret(self):
         with (
             patch.dict(os.environ, SIDECAR_ENV),
             patch.object(env.requests, "post", return_value=MagicMock(status_code=200)) as mock_post,
         ):
             env._sidecar_post("/naviq/reset")
 
-        mock_post.assert_called_once_with("http://sidecar:8080/naviq/reset", timeout=env.SIDECAR_REQUEST_TIMEOUT)
+        mock_post.assert_called_once_with(
+            "http://sidecar:8080/naviq/reset",
+            timeout=env.SIDECAR_REQUEST_TIMEOUT,
+            headers={"X-Sidecar-Secret": "test-shared-secret"},
+        )
+
+    def test_missing_shared_secret_raises_a_clear_error_before_posting(self):
+        # Fails closed on the caller's side too, not just the sidecar's -
+        # a request sent with an empty header is indistinguishable from a
+        # real auth failure in the logs, so this should never be attempted.
+        env_without_secret = {"SIDECAR_URL": "http://sidecar:8080"}
+        with (
+            patch.dict(os.environ, env_without_secret, clear=True),
+            patch.object(env.requests, "post") as mock_post,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "SIDECAR_SHARED_SECRET"):
+                env._sidecar_post("/naviq/reset")
+        mock_post.assert_not_called()
 
     def test_non_200_raises_with_the_status(self):
         response = MagicMock(status_code=500, text="Internal Server Error")

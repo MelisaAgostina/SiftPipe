@@ -17,6 +17,10 @@ services:
       # other target being unreachable before its own container exists.
       - JUICESHOP_URL=http://juiceshop:3000
       - SIDECAR_URL=http://sidecar:8080
+      # Shared secret the sidecar now requires on every reset route
+      # (sidecar/app.py::require_shared_secret) - added after an automated
+      # security review flagged those routes as unauthenticated.
+      - SIDECAR_SHARED_SECRET=${SIDECAR_SHARED_SECRET}
       - PLAYWRIGHT_HEADLESS=true
     volumes:
       - ${SIFTPIPE_REPO_ROOT}/results:/app/results
@@ -57,6 +61,11 @@ services:
       - ${SIFTPIPE_REPO_ROOT}:${SIFTPIPE_REPO_ROOT}:ro
     environment:
       - COMPOSE_PROJECT_NAME=siftpipe
+      # Required on every route except /health (sidecar/app.py::
+      # require_shared_secret) - deploy.sh's sidecar_post() and
+      # blocks/environment.py's _sidecar_post() both send this as the
+      # X-Sidecar-Secret header on every reset request.
+      - SIDECAR_SHARED_SECRET=${SIDECAR_SHARED_SECRET}
       - SIFTPIPE_REPO_ROOT=${SIFTPIPE_REPO_ROOT}
       - NAVIQ_SRC_PATH=${NAVIQ_SRC_PATH}
       - SIDECAR_REPO_ROOT=${SIFTPIPE_REPO_ROOT}

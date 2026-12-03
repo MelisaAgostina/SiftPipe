@@ -28,7 +28,21 @@ compose() {
 }
 
 sidecar_post() {
-  compose exec -T sidecar python -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://localhost:8080$1', method='POST'), timeout=120).read())"
+  # Reads SIDECAR_SHARED_SECRET from the sidecar container's OWN environment
+  # (set by docker-compose.yml's sidecar service, same as every other var
+  # that service already reads) - the request runs inside that container
+  # (`compose exec`), so it needs the secret the sidecar itself expects on
+  # every route now (sidecar/app.py::require_shared_secret), added after an
+  # automated security review flagged those routes as unauthenticated.
+  compose exec -T sidecar python -c "
+import os, urllib.request
+req = urllib.request.Request(
+    'http://localhost:8080$1',
+    method='POST',
+    headers={'X-Sidecar-Secret': os.environ['SIDECAR_SHARED_SECRET']},
+)
+print(urllib.request.urlopen(req, timeout=120).read())
+"
 }
 
 preflight() {
@@ -75,11 +89,14 @@ case "$cmd" in
           exit 1
         fi
         compose exec -T sidecar python -c "
-import json, urllib.request
+import json, os, urllib.request
 req = urllib.request.Request(
     'http://localhost:8080/siftpipe/reset-history',
     data=json.dumps({'confirm': 'RESET'}).encode(),
-    headers={'Content-Type': 'application/json'},
+    headers={
+        'Content-Type': 'application/json',
+        'X-Sidecar-Secret': os.environ['SIDECAR_SHARED_SECRET'],
+    },
     method='POST',
 )
 print(urllib.request.urlopen(req, timeout=120).read())

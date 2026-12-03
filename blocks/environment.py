@@ -55,10 +55,21 @@ def _sidecar_url():
 
 
 def _sidecar_post(path):
-    """POSTs a fixed reset endpoint on the sidecar; raises RuntimeError with the reason on any failure."""
+    """
+    POSTs a fixed reset endpoint on the sidecar; raises RuntimeError with the
+    reason on any failure. Sends the shared-secret header the sidecar now
+    requires on every route except /health (added after an automated
+    security review flagged every sidecar route as unauthenticated - see
+    sidecar/app.py::require_shared_secret) - fails closed on this side too
+    if the secret isn't configured, rather than sending an empty header
+    that would just read as an ordinary auth failure in the logs.
+    """
+    secret = os.getenv("SIDECAR_SHARED_SECRET")
+    if not secret:
+        raise RuntimeError("[env] SIDECAR_SHARED_SECRET is not set - cannot authenticate to the reset sidecar.")
     url = f"{_sidecar_url()}{path}"
     try:
-        resp = requests.post(url, timeout=SIDECAR_REQUEST_TIMEOUT)
+        resp = requests.post(url, timeout=SIDECAR_REQUEST_TIMEOUT, headers={"X-Sidecar-Secret": secret})
     except requests.exceptions.RequestException as e:
         raise RuntimeError(f"[env] Could not reach the reset sidecar at {url}: {e}") from e
     if resp.status_code != 200:
