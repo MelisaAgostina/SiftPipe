@@ -393,6 +393,93 @@ class TestFindRelatedStaticFindings(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]["vulnerability"], "IDOR")
 
+    def test_a_layout_field_recurring_across_pages_does_not_drive_a_match(self):
+        """
+        Second layer of the same live CWE-639 bug: after the static-side
+        frequency filter, every Mattermost channel's compose box was still
+        tagged CWE-639. Its field id "post_textbox" yields "post", which is
+        rare among the static findings (only post.go has it) - but the box
+        itself is page-layout, present on every channel page. A field id that
+        recurs across many distinct pages says nothing about the page it's on,
+        so its tokens must not drive a match - see _recurring_field_ids().
+        """
+        dynamic_target = {
+            "field_id": "post_textbox",
+            "field_name": None,
+            "field_type": "textarea",
+            "page_url": "http://localhost:8065/team/channels/town-square",
+            "action": "http://localhost:8065/team/channels/town-square",
+        }
+        static_findings = [
+            {"file": "server/channels/api4/post.go", "vulnerability": "IDOR", "cwe_id": "CWE-639"},
+            {"file": "server/channels/app/user.go", "vulnerability": "Unrelated A"},
+            {"file": "server/channels/app/team.go", "vulnerability": "Unrelated B"},
+            {"file": "server/channels/store/sqlstore/x.go", "vulnerability": "Unrelated C"},
+        ]
+
+        matches = gp.find_related_static_findings(dynamic_target, static_findings, recurring_field_ids={"post_textbox"})
+
+        # ("team" in the URL may still legitimately match team.go - only the
+        # field-id-driven post.go link is the bug.)
+        self.assertNotIn("CWE-639", [m.get("cwe_id") for m in matches])
+
+    def test_a_recurring_field_can_still_match_through_its_page_url(self):
+        """Only the field's own id/name tokens are discounted - the page it sits
+        on is still specific, so a URL keyword can still relate it."""
+        dynamic_target = {
+            "field_id": "post_textbox",
+            "field_name": None,
+            "field_type": "textarea",
+            "page_url": "http://x/billing/invoice",
+            "action": None,
+        }
+        static_findings = [
+            {"file": "server/channels/api4/post.go", "vulnerability": "IDOR"},
+            {"file": "server/billing/invoice.go", "vulnerability": "Injection"},
+        ]
+
+        matches = gp.find_related_static_findings(dynamic_target, static_findings, recurring_field_ids={"post_textbox"})
+
+        self.assertEqual([m["vulnerability"] for m in matches], ["Injection"])
+
+    def test_keywords_match_whole_words_not_substrings(self):
+        """Substring matching let "post" match "postgres" - a different word
+        that merely starts with the same letters."""
+        dynamic_target = {
+            "field_id": "post",
+            "field_name": None,
+            "field_type": None,
+            "page_url": "http://x/compose",
+            "action": None,
+        }
+        static_findings = [{"file": "store/postgres_store.go", "vulnerability": "Injection"}]
+
+        self.assertEqual(gp.find_related_static_findings(dynamic_target, static_findings), [])
+
+
+class TestRecurringFieldIds(unittest.TestCase):
+    @staticmethod
+    def _target(field_id, page_url):
+        return {"field_id": field_id, "page_url": page_url}
+
+    def test_field_on_enough_distinct_pages_is_recurring(self):
+        targets = [self._target("post_textbox", f"http://x/channels/{c}") for c in ("a", "b", "c")]
+        self.assertEqual(gp._recurring_field_ids(targets), {"post_textbox"})
+
+    def test_field_on_too_few_pages_is_not_recurring(self):
+        targets = [self._target("post_textbox", f"http://x/channels/{c}") for c in ("a", "b")]
+        self.assertEqual(gp._recurring_field_ids(targets), set())
+
+    def test_same_page_counts_once(self):
+        """Repeats on one page (a form field also caught by the generic input
+        scan) are one page, not several."""
+        targets = [self._target("q", "http://x/search")] * 3
+        self.assertEqual(gp._recurring_field_ids(targets), set())
+
+    def test_targets_without_a_field_id_are_ignored(self):
+        targets = [self._target(None, f"http://x/{p}") for p in ("a", "b", "c")]
+        self.assertEqual(gp._recurring_field_ids(targets), set())
+
 
 class TestTryExtractPartialJson(unittest.TestCase):
     def test_recovers_payloads_array_from_truncated_json(self):
@@ -498,6 +585,31 @@ class TestGeneratePayloads(unittest.TestCase):
         item = output["payloads"][0]
         self.assertEqual(item["cwe_id"], "CWE-89")
         self.assertEqual(item["owasp_category"], "A05")
+
+    @patch.object(gp, "ask_llm")
+    def test_a_compose_box_on_every_channel_page_is_not_tagged_from_static_findings(self, mock_ask_llm):
+        """End to end: generate_payloads() itself must work out which field ids
+        recur across pages and pass that into the matcher."""
+        with open("results/mattermost_attack_surface.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "forms": [],
+                    "inputs": [
+                        {"id": "post_textbox", "type": "textarea", "page_url": f"http://x/team/channels/{c}"}
+                        for c in ("town-square", "off-topic", "analisis")
+                    ],
+                    "endpoints": [],
+                },
+                f,
+            )
+        with open("results/mattermost_B3_static.json", "w", encoding="utf-8") as f:
+            json.dump({"findings": [{"file": "server/api4/post.go", "vulnerability": "IDOR", "cwe_id": "CWE-639"}]}, f)
+        mock_ask_llm.return_value = {"payloads": ["x"], "rationale": "test"}
+
+        output = gp.generate_payloads(client=object())
+
+        self.assertEqual(len(output["payloads"]), 3)
+        self.assertTrue(all(item["cwe_id"] is None for item in output["payloads"]))
 
     @patch.object(gp, "ask_llm")
     def test_llm_error_produces_empty_payloads_with_debug_info(self, mock_ask_llm):

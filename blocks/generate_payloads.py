@@ -182,14 +182,46 @@ def _keyword_document_frequency(static_findings):
     return freq
 
 
-def find_related_static_findings(dynamic_target, static_findings):
+# A field id seen on at least this many distinct pages is treated as part of
+# the site's layout rather than something specific to any one page. 3, not 2:
+# two pages sharing a field id can easily be a real per-page pair (a create
+# form and its edit form), but a third repeat is the pattern of a shared
+# template element.
+_RECURRING_FIELD_MIN_PAGES = 3
+
+
+def _recurring_field_ids(dynamic_targets):
+    """Field ids that appear on at least _RECURRING_FIELD_MIN_PAGES distinct
+    pages. The dynamic-side counterpart to _keyword_document_frequency(): that
+    one only sees how common a keyword is among the *static findings*, so it
+    can't notice a field that is common among the *crawled pages*. Real bug
+    found live (second layer of the CWE-639 mislabeling): Mattermost's compose
+    box has field id "post_textbox" on every channel page; "post" is rare in
+    the static corpus (only post.go has it), so every channel's message box
+    was tagged with post.go's CWE-639 finding. Counting distinct pages (not
+    targets) on purpose: the same field caught twice on one page - by the
+    forms scan and the generic input scan - is still one page."""
+    pages_by_field = {}
+    for target in dynamic_targets:
+        field_id = target.get("field_id")
+        if field_id:
+            pages_by_field.setdefault(field_id, set()).add(target.get("page_url"))
+    return {fid for fid, pages in pages_by_field.items() if len(pages) >= _RECURRING_FIELD_MIN_PAGES}
+
+
+def find_related_static_findings(dynamic_target, static_findings, recurring_field_ids=frozenset()):
     if not static_findings:
         return []
 
+    # A layout field (see _recurring_field_ids()) contributes no keywords of
+    # its own - only its page_url/action/type, which still say something about
+    # where this particular instance lives.
+    is_recurring = dynamic_target.get("field_id") in recurring_field_ids
+    own_values = [] if is_recurring else [dynamic_target.get("field_id"), dynamic_target.get("field_name")]
+
     keywords = set()
     for value in [
-        dynamic_target.get("field_id"),
-        dynamic_target.get("field_name"),
+        *own_values,
         dynamic_target.get("field_type"),
         dynamic_target.get("page_url"),
         dynamic_target.get("action"),
@@ -214,11 +246,15 @@ def find_related_static_findings(dynamic_target, static_findings):
     if not specific_keywords:
         return []
 
+    # Whole-word match against the same tokens _keyword_document_frequency()
+    # counted - a plain substring test let "post" match "postgres", and also
+    # made the frequency filter inconsistent with matching (it counted words,
+    # matching tested substrings).
     matches = []
     for finding in static_findings:
-        file_text = normalize_text(finding.get("file", ""))
-        vuln_text = normalize_text(finding.get("vulnerability", ""))
-        if any(kw in file_text or kw in vuln_text for kw in specific_keywords):
+        finding_words = set(normalize_text(finding.get("file", "")).split())
+        finding_words.update(normalize_text(finding.get("vulnerability", "")).split())
+        if specific_keywords & finding_words:
             matches.append(finding)
 
     # Route relevance ranking through B9's taxonomy engine (blocks/taxonomy.py)
@@ -392,9 +428,13 @@ def generate_payloads(client=None, target_profile=None):
     if not dynamic_targets:
         raise ValueError("No dynamic inputs detected to generate payloads.")
 
+    # Computed over every crawled target, not just the 20 that get payloads:
+    # recurrence is a property of the site, and the full list sees more of it.
+    recurring_field_ids = _recurring_field_ids(dynamic_targets)
+
     payload_outputs = []
     for dynamic_target in dynamic_targets[:20]:
-        related_findings = find_related_static_findings(dynamic_target, static_findings)
+        related_findings = find_related_static_findings(dynamic_target, static_findings, recurring_field_ids)
         prompt = build_prompt(dynamic_target, related_findings, static_findings)
         llm_result = ask_llm(prompt, client)
 
