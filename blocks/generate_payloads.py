@@ -50,15 +50,21 @@ def _is_priority_target(target, priority_paths):
 # i18n language-switcher form on literally every page let hidden fields
 # dominate the target budget (15/20 in the run that caught it), crowding
 # out genuinely interesting ones like the contact form's email/message.
-# "file": confirmed live repeatedly ("Input of type "file" cannot be
-# filled"), and worse than just a wasted attempt - real gap found live
-# 2026-09-06 against NaViQ's navitools tools: B7 only fills the *one* field
-# it's targeting, so attacking a text field on the same form as an unfilled
-# *required* file input still submits with that file field empty, and
-# Django's validation-error re-render echoes every submitted value back
-# (including a same-field payload like "../../etc/passwd" in a plain
-# textarea) - a real false-positive source in its own right, tracked
-# separately in dynamic_injector.py's Path_Traversal markers.
+# "file" used to be in this set too ("Input of type "file" cannot be
+# filled" - Playwright needs set_input_files(), not fill()). That blocked
+# both the file field being a *sibling* of the real target (worse than just
+# a wasted attempt - real gap found live 2026-09-06 against NaViQ's
+# navitools tools: B7 only fills the *one* field it's targeting, so
+# attacking a text field on the same form as an unfilled *required* file
+# input still submits with that file field empty, and Django's
+# validation-error re-render echoes every submitted value back, a real
+# false-positive source in its own right) and the file field ever being a
+# target itself. The sibling case is fixed on B7's side
+# (dynamic_injector.py's _fill_sibling_fields() now calls set_input_files()
+# with a harmless dummy file). The target case is fixed by removing "file"
+# from here: see build_prompt()'s field_type == "file" branch for how B5
+# generates filename-shaped payloads for it, and dynamic_injector.py's own
+# field_type-aware branch in _execute_one() for how B7 actually sends one.
 # "radio"/"checkbox": single-choice/toggle controls, not free text - same
 # "not an <input>/<textarea>" Playwright error as a <select>. Worse, a
 # radio *group* (one shared field name, several id'd options) produced one
@@ -66,7 +72,7 @@ def _is_priority_target(target, priority_paths):
 # turned 1 real field into 5 identical, all-unfillable targets, filling
 # B5's MAX_TARGETS=20 budget and leaving 4 of 9 navitools tools with zero
 # payloads generated at all that run.
-_UNFILLABLE_FIELD_TYPES = {"hidden", "file", "radio", "checkbox"}
+_UNFILLABLE_FIELD_TYPES = {"hidden", "radio", "checkbox"}
 
 
 def build_dynamic_targets(attack_surface, target_profile=None):
@@ -330,6 +336,23 @@ _REASONING_ATTACK_RULE = (
     "auth-bypass attempts if none of them genuinely fit."
 )
 
+# Appended (not substituted) whenever the field itself is a file upload -
+# whichever of _GENERIC_ATTACK_RULE/_REASONING_ATTACK_RULE applies still
+# decides *what weakness* to test for, but the output must still be shaped
+# like a filename, or Playwright's set_input_files() (dynamic_injector.py's
+# _execute_one()) has nothing sensible to upload. Without this, the generic
+# rule alone would ask for things like a raw "<script>..." string, which
+# makes no sense as a filename, or the reasoning rule alone could still
+# forget the result has to be filename-shaped even once it reasons toward
+# the right weakness.
+_FILE_UPLOAD_ATTACK_RULE = (
+    "- This field is a FILE UPLOAD: every payload must be a plausible filename, not raw "
+    "script/SQL/shell text - e.g. path traversal (../../etc/passwd), null-byte-style tricks "
+    "(shell.php%00.png), double extensions (shell.php.png), or an extension that mismatches "
+    "the declared file type. The uploaded bytes stay a harmless placeholder; only the "
+    "filename is the attack."
+)
+
 
 def build_prompt(dynamic_target, related_findings, static_findings):
     """
@@ -392,6 +415,14 @@ def build_prompt(dynamic_target, related_findings, static_findings):
         for f in static_findings[:2]:
             context_lines.append(f"  - {f.get('vulnerability')} ({f.get('confidence')})")
 
+    rules = [
+        "- Exactly 5 short attack strings in the payloads array.",
+        _REASONING_ATTACK_RULE if weakness_known else _GENERIC_ATTACK_RULE,
+    ]
+    if dynamic_target.get("field_type") == "file":
+        rules.append(_FILE_UPLOAD_ATTACK_RULE)
+    rules.extend(["- Strings only — no nested objects.", "- No explanation outside the JSON."])
+
     context_lines.extend(
         [
             "",
@@ -403,10 +434,7 @@ def build_prompt(dynamic_target, related_findings, static_findings):
             "}",
             "",
             "Rules:",
-            "- Exactly 5 short attack strings in the payloads array.",
-            _REASONING_ATTACK_RULE if weakness_known else _GENERIC_ATTACK_RULE,
-            "- Strings only — no nested objects.",
-            "- No explanation outside the JSON.",
+            *rules,
         ]
     )
 

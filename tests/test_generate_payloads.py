@@ -72,16 +72,15 @@ class TestBuildDynamicTargets(unittest.TestCase):
         self.assertEqual(len(targets), 1)
         self.assertEqual(targets[0]["field_name"], "message")
 
-    def test_file_and_radio_and_checkbox_fields_are_excluded(self):
+    def test_radio_and_checkbox_fields_are_excluded_file_is_now_a_real_target(self):
         """
-        Real gap found live 2026-09-06 against NaViQ's navitools tools:
-        "file" fields error out on fill() every time ("Input of type
-        "file" cannot be filled"), and worse - a form with an unfilled
-        *required* file field still submits when a different field is
-        attacked, and Django's validation-error re-render echoes the
-        submitted payload back, a false-positive source in its own right.
         "radio"/"checkbox" hit the same "not an <input>/<textarea>"
-        Playwright error a <select> does.
+        Playwright error a <select> does, so they stay excluded. "file" used
+        to be excluded too (fill() can't handle it - needs
+        set_input_files()), but is now a real target: build_prompt()
+        generates filename-shaped payloads for it (its own field_type ==
+        "file" rule), and dynamic_injector.py's _execute_one() actually
+        uploads one instead of calling fill().
         """
         attack_surface = {
             "forms": [
@@ -103,8 +102,8 @@ class TestBuildDynamicTargets(unittest.TestCase):
 
         targets = gp.build_dynamic_targets(attack_surface)
 
-        self.assertEqual(len(targets), 1)
-        self.assertEqual(targets[0]["field_name"], "context")
+        self.assertEqual(len(targets), 2)
+        self.assertEqual({t["field_name"] for t in targets}, {"context", "image"})
 
     def test_radio_group_does_not_produce_one_target_per_option(self):
         """
@@ -172,14 +171,15 @@ class TestBuildDynamicTargets(unittest.TestCase):
         self.assertEqual(targets[0]["type"], "input")
         self.assertEqual(targets[0]["field_id"], "q")
 
-    def test_unfillable_input_types_are_excluded_too(self):
+    def test_unfillable_input_types_are_excluded_too_file_is_now_a_real_target(self):
         """
         Real gap found live 2026-09-06: attack_surface["inputs"] (the
         generic input:visible/textarea:visible DOM scan, separate from
-        extract_forms()) never had the file/radio/checkbox exclusion
-        applied at all - a file field already excluded via "forms" still
-        leaked back in through this separate loop for the exact same
-        physical element on NaViQ's navitools tool pages.
+        extract_forms()) never had the radio/checkbox exclusion applied at
+        all - a field already excluded via "forms" still leaked back in
+        through this separate loop for the exact same physical element on
+        NaViQ's navitools tool pages. "file" is no longer excluded (see the
+        "forms" version of this test above).
         """
         attack_surface = {
             "forms": [],
@@ -192,8 +192,8 @@ class TestBuildDynamicTargets(unittest.TestCase):
 
         targets = gp.build_dynamic_targets(attack_surface)
 
-        self.assertEqual(len(targets), 1)
-        self.assertEqual(targets[0]["field_id"], "q")
+        self.assertEqual(len(targets), 2)
+        self.assertEqual({t["field_id"] for t in targets}, {"q", "id_image"})
 
     def test_endpoints_are_fallback_only_when_nothing_else_found(self):
         attack_surface = {"forms": [], "inputs": [], "endpoints": ["http://x/api/v4/posts"]}
@@ -661,6 +661,27 @@ class TestBuildPrompt(unittest.TestCase):
     def test_prompt_still_asks_for_exactly_five_payloads(self):
         prompt = gp.build_prompt(self._target, [], [])
         self.assertIn("- Exactly 5 short attack strings in the payloads array.", prompt)
+
+    def test_a_file_field_gets_the_filename_shaped_rule(self):
+        file_target = dict(self._target, field_type="file")
+        prompt = gp.build_prompt(file_target, [], [])
+        self.assertIn("FILE UPLOAD", prompt)
+        self.assertIn("plausible filename", prompt)
+
+    def test_a_file_field_still_gets_weakness_reasoning_when_a_finding_matches(self):
+        # The filename-shaped rule is additive - a file field matched to a
+        # real weakness (e.g. CWE-22 path traversal) should get both: the
+        # real weakness definition to reason from, AND the filename-shape
+        # constraint, not one instead of the other.
+        file_target = dict(self._target, field_type="file")
+        findings = [{"file": "x.go", "vulnerability": "Path Traversal", "cwe_id": "CWE-22"}]
+        prompt = gp.build_prompt(file_target, findings, findings)
+        self.assertIn("FILE UPLOAD", prompt)
+        self.assertIn("restricted parent directory", prompt)  # CWE-22's real definition
+
+    def test_a_non_file_field_does_not_get_the_filename_rule(self):
+        prompt = gp.build_prompt(self._target, [], [])
+        self.assertNotIn("FILE UPLOAD", prompt)
 
 
 class TestTryExtractPartialJson(unittest.TestCase):

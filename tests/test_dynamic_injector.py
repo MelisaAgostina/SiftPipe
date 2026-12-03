@@ -189,6 +189,14 @@ class FakePage:
     def fill(self, selector, value):
         self.last_filled = value
 
+    def set_input_files(self, selector, file_payload):
+        # Mirrors fill()'s AUTO_BODY bookkeeping: FakeRequest's AUTO_BODY mode
+        # just needs *a* value to embed and find again, regardless of
+        # whether it's really multipart - the exact Content-Disposition
+        # filename parsing is proven directly against real multipart bytes in
+        # TestMultipartFilenames/TestRequestCarriesPayload instead.
+        self.last_filled = file_payload.get("name", "")
+
     def wait_for_load_state(self, state=None, timeout=None):
         pass
 
@@ -278,12 +286,6 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
                     "field_name": "unknown",
                     "target": "post_textbox",
                     "payloads": ["' OR 1=1 --", "hello world"],
-                },
-                {
-                    # Must be skipped entirely — set_input_files isn't implemented.
-                    "page_url": "http://localhost:8065/upload",
-                    "field_id": "fileUploadInput",
-                    "payloads": ["evil.txt"],
                 },
             ]
         }
@@ -404,13 +406,70 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         self.assertEqual(attempted, ["siftpipe_probe", "p1", "p3"])
         self.assertEqual(result["total_executed"], 3)
 
-    def test_file_upload_target_is_skipped(self):
-        # Leading None is the auth-probe response (timeout -> not vulnerable,
-        # no finding) that now runs once per field before its payloads.
-        result = self._run([None, None, None])
-        self.assertEqual(result["total_executed"], 3)
-        for finding in result["findings"]:
-            self.assertNotEqual(finding["field_id"], "fileUploadInput")
+    def test_file_upload_target_is_now_attempted_not_skipped(self):
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/upload",
+                            "field_id": "fileUploadInput",
+                            "field_type": "file",
+                            "target": "fileUploadInput",
+                            "payloads": ["evil.txt"],
+                        },
+                    ]
+                },
+                f,
+            )
+
+        # auth-probe + 1 payload, both timeouts - every attempt is attempted,
+        # not skipped (the set_input_files() integration specifically is
+        # proven by test_file_upload_uses_set_input_files_not_fill() below).
+        result = self._run([None, None])
+        self.assertEqual(result["total_executed"], 2)
+
+    def test_file_upload_uses_set_input_files_not_fill(self):
+        """The actual proof: a file-type target's payload reaches
+        page.set_input_files(), not page.fill() - which Playwright flatly
+        refuses on a file input ("Input of type "file" cannot be filled")."""
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/upload",
+                            "field_id": "fileUploadInput",
+                            "field_type": "file",
+                            "target": "fileUploadInput",
+                            "payloads": ["../../etc/passwd"],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        page = FakePage([None, None])  # auth-probe + the one real payload, both timeouts
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(page)
+
+        fill_calls = []
+        real_fill = FakePage.fill
+
+        def spy_fill(self, selector, value):
+            fill_calls.append(selector)
+            return real_fill(self, selector, value)
+
+        with patch.object(FakePage, "fill", spy_fill), patch.object(di, "sync_playwright", fake_sync_playwright):
+            result = di.run_payloads(self.validated_path, {})
+
+        self.assertEqual(result["total_executed"], 2)
+        # fill() is still called for _login()'s own username/password fields
+        # (unrelated to the attack) - the file field's own selector must
+        # never be among them.
+        self.assertNotIn(di._build_selector("fileUploadInput", None), fill_calls)
+        self.assertEqual(page.last_filled, "../../etc/passwd")
 
     def test_sql_error_response_is_detected_as_injection(self):
         responses = [
@@ -1065,6 +1124,37 @@ class TestRequestCarriesPayload(unittest.TestCase):
         headers = {"content-type": "multipart/form-data; boundary=XYZ"}
         self.assertTrue(di._request_carries_payload(self._req(body, headers), self.PAYLOAD))
 
+    def test_multipart_file_upload_matches_on_filename_not_content(self):
+        """
+        A file-upload attempt's payload is the chosen *filename*, not the
+        field's value (the uploaded bytes stay a harmless placeholder) -
+        without _multipart_filenames(), this would always read as
+        "couldn't tie reply to attempt" (the filename lives in the part's
+        Content-Disposition header, which _multipart_text_values() discards),
+        making every file-upload result an unverifiable error, never a real
+        confirmed/discarded.
+        """
+        filename_payload = "../../etc/passwd"
+        body = (
+            '--XYZ\r\nContent-Disposition: form-data; name="csrf"\r\n\r\nt0ken\r\n'
+            f'--XYZ\r\nContent-Disposition: form-data; name="image"; filename="{filename_payload}"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+            "\x89PNG\r\n"
+            "--XYZ--\r\n"
+        )
+        headers = {"content-type": "multipart/form-data; boundary=XYZ"}
+        self.assertTrue(di._request_carries_payload(self._req(body, headers), filename_payload))
+
+    def test_multipart_file_upload_does_not_match_a_different_filename(self):
+        body = (
+            '--XYZ\r\nContent-Disposition: form-data; name="image"; filename="innocent.png"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+            "\x89PNG\r\n"
+            "--XYZ--\r\n"
+        )
+        headers = {"content-type": "multipart/form-data; boundary=XYZ"}
+        self.assertFalse(di._request_carries_payload(self._req(body, headers), "../../etc/passwd"))
+
     def test_browser_line_ending_normalisation_is_tolerated(self):
         payload = "line1\nline2"
         body = "text=line1%0D%0Aline2"
@@ -1098,6 +1188,29 @@ class TestRequestCarriesPayload(unittest.TestCase):
         self.assertFalse(di._is_reply_to_attempt(other, BASE, self.PAYLOAD))
         static = FakeResponse(f"{BASE}/static/app.js", 200, "{}", request_body=body)
         self.assertFalse(di._is_reply_to_attempt(static, BASE, self.PAYLOAD))
+
+
+class TestMultipartFilenames(unittest.TestCase):
+    def test_extracts_the_filename_of_a_file_part(self):
+        body = (
+            '--XYZ\r\nContent-Disposition: form-data; name="image"; filename="evil.php.png"\r\n\r\nbytes\r\n--XYZ--\r\n'
+        )
+        self.assertEqual(di._multipart_filenames(body, "multipart/form-data; boundary=XYZ"), ["evil.php.png"])
+
+    def test_text_parts_without_a_filename_are_ignored(self):
+        body = '--XYZ\r\nContent-Disposition: form-data; name="csrf"\r\n\r\nt0ken\r\n--XYZ--\r\n'
+        self.assertEqual(di._multipart_filenames(body, "multipart/form-data; boundary=XYZ"), [])
+
+    def test_not_multipart_returns_empty_list(self):
+        self.assertEqual(di._multipart_filenames('{"a": 1}', "application/json"), [])
+
+    def test_multiple_file_parts_all_extracted(self):
+        body = (
+            '--XYZ\r\nContent-Disposition: form-data; name="a"; filename="one.txt"\r\n\r\nx\r\n'
+            '--XYZ\r\nContent-Disposition: form-data; name="b"; filename="two.txt"\r\n\r\ny\r\n'
+            "--XYZ--\r\n"
+        )
+        self.assertEqual(di._multipart_filenames(body, "multipart/form-data; boundary=XYZ"), ["one.txt", "two.txt"])
 
 
 class TestReplyIsTiedToTheAttempt(unittest.TestCase):

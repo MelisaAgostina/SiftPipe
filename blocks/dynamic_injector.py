@@ -243,14 +243,22 @@ def _json_string_values(obj, depth=0):
             yield from _json_string_values(value, depth)
 
 
-def _multipart_text_values(text, content_type):
-    """Text of each part of a multipart/form-data body (best effort)."""
+def _multipart_boundary(text, content_type):
+    """The "--boundary" delimiter string multipart/form-data parts were split
+    on, or None if `text` isn't multipart at all - shared by
+    _multipart_text_values() and _multipart_filenames()."""
     match = re.search(r"boundary=([^;]+)", content_type or "", re.IGNORECASE)
     if match:
-        boundary = "--" + match.group(1).strip().strip('"')
-    elif text.startswith("--"):
-        boundary = text.split("\r\n", 1)[0].strip()
-    else:
+        return "--" + match.group(1).strip().strip('"')
+    if text.startswith("--"):
+        return text.split("\r\n", 1)[0].strip()
+    return None
+
+
+def _multipart_text_values(text, content_type):
+    """Text of each part of a multipart/form-data body (best effort)."""
+    boundary = _multipart_boundary(text, content_type)
+    if boundary is None:
         return []
     values = []
     for part in text.split(boundary):
@@ -258,6 +266,32 @@ def _multipart_text_values(text, content_type):
             continue
         values.append(part.split("\r\n\r\n", 1)[1].rstrip("\r\n").removesuffix("--").rstrip("\r\n"))
     return values
+
+
+def _multipart_filenames(text, content_type):
+    """
+    The filename="..." of each file part of a multipart/form-data body (best
+    effort) - the counterpart to _multipart_text_values() for a file-upload
+    attempt, where the attempt's payload is the chosen filename, not a text
+    field's value. Without this, _request_carries_payload() could never tie
+    a file-upload submission back to its attempt (the filename lives in the
+    part's Content-Disposition header, before the "\r\n\r\n" split
+    _multipart_text_values() reads after - a file part's value there is the
+    uploaded bytes, not the name), so every file-upload result would read as
+    an unverifiable "error", never a real confirmed/discarded.
+    """
+    boundary = _multipart_boundary(text, content_type)
+    if boundary is None:
+        return []
+    names = []
+    for part in text.split(boundary):
+        if "\r\n\r\n" not in part:
+            continue
+        header_section = part.split("\r\n\r\n", 1)[0]
+        match = re.search(r'filename="([^"]*)"', header_section)
+        if match:
+            names.append(match.group(1))
+    return names
 
 
 def _request_carries_payload(request, payload):
@@ -292,6 +326,7 @@ def _request_carries_payload(request, payload):
         pass
     candidates.extend(value for _key, value in parse_qsl(text, keep_blank_values=True))
     candidates.extend(_multipart_text_values(text, content_type))
+    candidates.extend(_multipart_filenames(text, content_type))
 
     for candidate in candidates:
         if _normalize_payload_text(candidate) == want:
@@ -499,7 +534,9 @@ def _submit(page, input_selector):
     page.keyboard.press("Enter")
 
 
-def _execute_one(browser, storage_state, page_url, input_selector, payload, pid, target_profile, run_id):
+def _execute_one(
+    browser, storage_state, page_url, input_selector, payload, pid, target_profile, run_id, field_type=None
+):
     """
     Runs one payload in its own browser context — logged in via `storage_state`
     captured once at the start of the run, instead of a fresh login — so each
@@ -511,6 +548,15 @@ def _execute_one(browser, storage_state, page_url, input_selector, payload, pid,
     before the payload field is ever really processed), submit it (_submit()
     — a real button when the field is inside a <form>, Enter otherwise) and
     capture the resulting response.
+
+    field_type == "file": the target field itself is a file upload, so
+    `payload` (build_prompt()'s filename-shaped string — see
+    generate_payloads.py's _FILE_UPLOAD_ATTACK_RULE) is sent as the
+    uploaded file's *name* via set_input_files(), not as fill() text, which
+    Playwright flatly refuses on a file input ("Input of type "file" cannot
+    be filled"). The uploaded bytes stay the same harmless placeholder
+    _fill_sibling_fields() already uses for a file field that isn't the
+    target - only the name is the attack.
     Uses page.expect_response() scoped to the submit action itself, instead
     of a page-wide listener + fixed sleep — that gave no real correlation
     between "this payload's submission" and "whatever same-origin response
@@ -550,7 +596,10 @@ def _execute_one(browser, storage_state, page_url, input_selector, payload, pid,
     try:
         page.goto(page_url, wait_until="domcontentloaded", timeout=15000)
         page.wait_for_selector(input_selector, timeout=8000)
-        page.fill(input_selector, payload)
+        if field_type == "file":
+            page.set_input_files(input_selector, {"name": payload, "mimeType": "image/png", "buffer": _DUMMY_PNG_BYTES})
+        else:
+            page.fill(input_selector, payload)
         _fill_sibling_fields(page, input_selector)
 
         try:
@@ -836,12 +885,8 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                 target = item.get("target") or page_url
                 field_id = item.get("field_id")
                 field_name = item.get("field_name")
+                field_type = item.get("field_type")
                 payload_list = item.get("payloads") or []
-
-                # ── Skip file inputs — needs set_input_files(), deferred to later sprint ──
-                if field_id == "fileUploadInput":
-                    print(f"[B7] Skipping fileUploadInput at {page_url} (requires set_input_files)")
-                    continue
 
                 selector = _build_selector(field_id, field_name)
 
@@ -859,9 +904,16 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                 # open endpoints, same as every other rule-based B7 detection.
                 total += 1
                 anon_pid = f"{idx}_anon"
+                # A file field still needs a filename-shaped probe value
+                # (set_input_files() is keyed by _execute_one's own
+                # field_type branch, not by what this string looks like) -
+                # ".png" keeps it a plausible upload rather than an
+                # extension-less name some validators reject outright before
+                # the access-control question is even reached.
+                anon_probe_value = "siftpipe_probe.png" if field_type == "file" else "siftpipe_probe"
                 print(f"[B7] [{anon_pid}] auth-probe {field_id or selector} @ {page_url}")
                 anon_r = _execute_one(
-                    browser, None, page_url, selector, "siftpipe_probe", anon_pid, target_profile, run_id
+                    browser, None, page_url, selector, anon_probe_value, anon_pid, target_profile, run_id, field_type
                 )
                 anon_status = anon_r.get("status_code")
                 if anon_status is not None and 200 <= anon_status < 300 and anon_r.get("reply_verified"):
@@ -872,7 +924,7 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                         "target": target,
                         "endpoint": page_url,
                         "field_id": field_id,
-                        "payload": "siftpipe_probe",
+                        "payload": anon_probe_value,
                         "static_finding_id": item.get("static_finding_id"),
                         "vulnerability": "Broken_Access_Control",
                         "cwe_id": vuln_taxonomy["cwe_id"],
@@ -898,7 +950,7 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                     print(f"[B7] [{pid}] {field_id or selector} @ {page_url} | {repr(payload)[:60]}")
 
                     raw_r = _execute_one(
-                        browser, storage_state, page_url, selector, payload, pid, target_profile, run_id
+                        browser, storage_state, page_url, selector, payload, pid, target_profile, run_id, field_type
                     )
 
                     # ── Detection rules ──
