@@ -573,9 +573,11 @@ def generate_payloads(client=None, target_profile=None):
                 )
             )
 
-    idor_group = build_idor_probe_group(static_findings, target_profile)
-    if idor_group is not None:
-        payload_outputs.append(idor_group)
+    # build_idor_probe_group() returns a list, not a single dict-or-None: a
+    # target can have more than one live-testable IDOR spec now (Mattermost
+    # has two), so more than one real finding can each contribute its own
+    # candidate in the same run.
+    payload_outputs.extend(build_idor_probe_group(static_findings, target_profile))
 
     output = {
         "status": "complete",

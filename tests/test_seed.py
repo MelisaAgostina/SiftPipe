@@ -54,7 +54,8 @@ class TestSeedMattermostIdorSetup(unittest.TestCase):
         # session.post() calls: admin login, create user A, create team, add
         # A to team, create public channel, add A to public channel, post
         # the fictitious message, create user B, create A's private
-        # channel, add only A to it, post the marker message.
+        # channel, add only A to it, post the marker message, create the
+        # incoming webhook owned by A.
         self.responses = [
             _resp(200, {}, token="admin-token-xyz"),  # 1. admin login
             _resp(201, {"id": "userA-id-111"}),  # 2. create user A
@@ -67,6 +68,7 @@ class TestSeedMattermostIdorSetup(unittest.TestCase):
             _resp(201, {"id": "chan-private-id-666"}),  # 9. create private channel
             _resp(201, {}),  # 10. add A to private channel
             _resp(201, {"id": "post-id-777"}),  # 11. post marker message
+            _resp(201, {"id": "hook-id-888"}),  # 12. create incoming webhook owned by A
         ]
 
     def tearDown(self):
@@ -82,8 +84,8 @@ class TestSeedMattermostIdorSetup(unittest.TestCase):
         with open(idor_seed_path("mattermost"), encoding="utf-8") as f:
             data = json.load(f)
 
-        # Exactly the three keys the brief specifies, no more.
-        self.assertEqual(set(data.keys()), {"user_id", "channel_id", "post_text"})
+        # The three original keys plus the two the webhook probe added.
+        self.assertEqual(set(data.keys()), {"user_id", "channel_id", "post_text", "hook_id", "webhook_marker"})
 
         # Values must come from the mocked responses (account A's id and the
         # NEW private channel's id), never hardcoded strings, and never
@@ -93,6 +95,8 @@ class TestSeedMattermostIdorSetup(unittest.TestCase):
         self.assertNotEqual(data["channel_id"], "chan-public-id-333")
         self.assertNotEqual(data["user_id"], "userB-id-555")
         self.assertEqual(data["post_text"], seed.IDOR_PROBE_MARKER)
+        self.assertEqual(data["hook_id"], "hook-id-888")
+        self.assertEqual(data["webhook_marker"], seed.IDOR_PROBE_WEBHOOK_MARKER)
 
     def test_private_channel_creation_payload_has_type_p(self):
         with patch("requests.Session.post") as mock_post:
@@ -145,6 +149,38 @@ class TestSeedMattermostIdorSetup(unittest.TestCase):
             seed.seed_mattermost()
 
         self.assertEqual(mock_post.call_count, len(self.responses))
+
+    def test_webhook_is_created_in_the_public_channel_owned_by_account_a(self):
+        with patch("requests.Session.post") as mock_post:
+            mock_post.side_effect = self.responses
+            seed.seed_mattermost()
+
+        hook_calls = [call for call in mock_post.call_args_list if str(call.args[0]).endswith("/hooks/incoming")]
+        self.assertEqual(len(hook_calls), 1)
+        payload = hook_calls[0].kwargs.get("json", {})
+        # The public channel (chan-public-id-333), not the private IDOR
+        # channel - this finding's own permission check doesn't depend on
+        # channel membership, so there's no need to couple it to the other
+        # probe's private channel.
+        self.assertEqual(payload.get("channel_id"), "chan-public-id-333")
+        self.assertEqual(payload.get("user_id"), "userA-id-111")
+        self.assertEqual(payload.get("display_name"), seed.IDOR_PROBE_WEBHOOK_MARKER)
+
+    def test_webhook_creation_failure_is_skipped_gracefully(self):
+        # A box with incoming webhooks disabled (or any other reason this
+        # one call fails) must not abort the rest of seeding or raise - the
+        # post.go probe's seed data is unaffected, just without the
+        # webhook-probe keys.
+        responses = self.responses[:-1] + [_resp(501, {"message": "Incoming webhooks have been disabled"})]
+        with patch("requests.Session.post") as mock_post:
+            mock_post.side_effect = responses
+            seed.seed_mattermost()  # must not raise
+
+        with open(idor_seed_path("mattermost"), encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(set(data.keys()), {"user_id", "channel_id", "post_text"})
+        self.assertNotIn("hook_id", data)
+        self.assertNotIn("webhook_marker", data)
 
 
 class TestSeedMattermostWithoutIdorEnvVars(unittest.TestCase):

@@ -74,6 +74,12 @@ MESSAGE = "¡Hola! Este es un mensaje semilla inyectado por el orquestador Pytho
 # other content a real deployment might already have in Mattermost.
 IDOR_PROBE_MARKER = "siftpipe-idor-probe-marker"
 
+# Same idea, for the second, independent IDOR probe (webhook.go) added
+# alongside this const: a distinctive incoming-webhook display name so the
+# live probe can tell "I'm reading A's webhook" apart from anything else
+# already configured on a real deployment.
+IDOR_PROBE_WEBHOOK_MARKER = "siftpipe-idor-probe-webhook-marker"
+
 
 def seed_mattermost():
     NEW_USER, NEW_TEAM, NEW_CHANNEL = _seed_data()
@@ -163,10 +169,42 @@ def seed_mattermost():
     idor_post_res = session.post(f"{BASE_URL}/posts", json=idor_post_data, headers=headers)
     idor_post_res.raise_for_status()
 
+    seed_data = {"user_id": user_id, "channel_id": idor_channel_id, "post_text": IDOR_PROBE_MARKER}
+
+    # Second, independent IDOR-probe target (api4/webhook.go's
+    # getIncomingHook): an incoming webhook owned by account A, in the
+    # ordinary public channel (not the private one above - this finding's
+    # own ownership check doesn't depend on channel membership). Created by
+    # the admin session with user_id set to account A's id, so account A
+    # "owns" it (api4/webhook.go's createIncomingHook lets the creating
+    # session hand ownership to another user id, which a System Admin
+    # session is always permitted to do) without account A needing any
+    # webhook-management permission of its own.
+    #
+    # Deliberately optional and separately-failing: a box with
+    # EnableIncomingWebhooks=false (or any other reason this specific call
+    # fails) must not abort the rest of seeding - it just means this run's
+    # idor_seed.json has no hook_id/webhook_marker, so B5's
+    # "mattermost_incoming_webhook" IDOR-probe spec has nothing to build
+    # from this run (treated the same as "setup hasn't run for this
+    # candidate", not an error) - the post.go probe above is unaffected.
+    print("12. Creando un incoming webhook propiedad de la cuenta A para la segunda prueba IDOR...")
+    try:
+        webhook_res = session.post(
+            f"{BASE_URL}/hooks/incoming",
+            json={"channel_id": channel_id, "display_name": IDOR_PROBE_WEBHOOK_MARKER, "user_id": user_id},
+            headers=headers,
+        )
+        webhook_res.raise_for_status()
+        seed_data["hook_id"] = webhook_res.json().get("id")
+        seed_data["webhook_marker"] = IDOR_PROBE_WEBHOOK_MARKER
+    except requests.RequestException as e:
+        print(f"[seed] Omitiendo la segunda prueba IDOR (incoming webhook) - no bloqueante: {e}")
+
     seed_path = idor_seed_path("mattermost")
     os.makedirs(os.path.dirname(seed_path), exist_ok=True)
     with open(seed_path, "w", encoding="utf-8") as f:
-        json.dump({"user_id": user_id, "channel_id": idor_channel_id, "post_text": IDOR_PROBE_MARKER}, f)
+        json.dump(seed_data, f)
 
     print("Seed script finished successfully. Environment ready for Playwright.")
 
