@@ -344,11 +344,12 @@ Paste in the non-secret keys from `.env.example` (`MM_ADMIN_EMAIL`,
 same `MM_USERNAME` (email) + `MM_PASSWORD` (SSM), so they must describe the
 account that actually exists; a wrong `MM_USERNAME` shows up as a B4 login
 timeout, not as an obvious "bad credentials" — also paste in
-`NAVIQ_IDOR_B_USERNAME` if you want the NaViQ IDOR probe active in
-production (optional — omit it and that probe's setup just logs a skip
-line, same as a local box that predates this feature) — plus
-these lines — **all of these vary per-deployment, re-check every time**,
-not just the first:
+`MM_IDOR_B_EMAIL`/`MM_IDOR_B_USERNAME`/`MM_IDOR_CHANNEL` and
+`NAVIQ_IDOR_B_USERNAME` if you want either target's IDOR probe active in
+production (both optional, independently — omit either and that one
+probe's setup just logs a skip line, same as a local box that predates
+this feature) — plus these lines — **all of these vary per-deployment,
+re-check every time**, not just the first:
 
 ```
 SIFTPIPE_SSM_PATH=/siftpipe/
@@ -360,11 +361,18 @@ FRONTEND_ORIGIN=https://siftpipe.com
 SITE_ADDRESS=api.siftpipe.com
 ```
 
-(The Mattermost side of this same probe, `MM_IDOR_B_EMAIL`/
-`MM_IDOR_B_USERNAME`/`MM_IDOR_B_PASSWORD`/`MM_IDOR_CHANNEL`, isn't covered
-here - its setup runs host-side via `seed.py`, a different mechanism than
-`NAVIQ_IDOR_B_*`'s Compose-interpolation constraint above, not verified
-as part of this change.)
+**`MM_IDOR_B_PASSWORD` can instead go in SSM** (`/siftpipe/MM_IDOR_B_PASSWORD`,
+same convention as the 6 secrets in A3), unlike `NAVIQ_IDOR_B_PASSWORD`
+above - verified directly: `seed.py` runs as a plain subprocess of
+`siftpipe-api`'s own already-running process (`run_seed_script()`'s
+`subprocess.run([sys.executable, "seed.py"], check=True)`, no container
+boundary involved), which inherits that process's full environment,
+already backfilled from SSM by `load_aws_secrets()` at startup - confirmed
+live that a plain `subprocess.run` with no `env=` override does inherit
+the parent's environment, and that `seed.py`'s own `load_dotenv()` call
+does not override an already-set variable. So either `.env` or SSM works
+for all four `MM_IDOR_B_*`/`MM_IDOR_CHANNEL` values; pick whichever matches
+how you're already handling the rest of this box's secrets.
 
 `AWS_REGION`/`AWS_DEFAULT_REGION` stay `us-east-1` as long as everything
 else does too. `NAVIQ_PASSWORD` only changes if the SSM parameter's value
