@@ -350,7 +350,16 @@ _FILE_UPLOAD_ATTACK_RULE = (
     "script/SQL/shell text - e.g. path traversal (../../etc/passwd), null-byte-style tricks "
     "(shell.php%00.png), double extensions (shell.php.png), or an extension that mismatches "
     "the declared file type. The uploaded bytes stay a harmless placeholder; only the "
-    "filename is the attack."
+    "filename is the attack.\n"
+    "  EXCEPTION: if the weakness is specifically about the server/renderer trusting a "
+    "file's declared type without validating its actual content (e.g. stored XSS via an "
+    "uploaded image, missing content-type sniffing/sanitization - not a filename or path "
+    "issue), you may instead output exactly one of these two literal tokens, unchanged, as "
+    'the entire payload: "SIFTPIPE_CONTENT_SVG_XSS" or "SIFTPIPE_CONTENT_GIF_JS_POLYGLOT". '
+    "Each names a pre-built, hand-reviewed real attack file (an SVG and a GIF/JS polyglot, "
+    "respectively, each with a harmless embedded script) that the pipeline sends verbatim - "
+    "never invent a different token, and never use one of these two tokens for an ordinary "
+    "filename-shaped attack."
 )
 
 

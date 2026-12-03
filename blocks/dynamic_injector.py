@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -97,6 +98,75 @@ _DUMMY_PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
     b"\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
 )
+
+# Content-based file-upload attack payloads (CWE-434/CWE-79: the upload is
+# well-formed under its declared type, but a reader that trusts that type
+# without sanitizing content executes the embedded script). Unlike the
+# filename-shaped attacks above (where only the *name* matters and the bytes
+# stay an inert placeholder), these two the bytes themselves ARE the attack -
+# so, unlike every other payload class in this file, they are not built from
+# build_prompt()'s free-form LLM output. generate_payloads.py's
+# _FILE_UPLOAD_ATTACK_RULE instead asks the model for one of these two exact,
+# exact-vocabulary token strings when (and only when) the weakness actually
+# concerns file *content* validation rather than the filename - the model
+# picks *whether* this attack class fits, never *what bytes* get sent.
+# Keeping the bytes hand-built and reviewed here, not LLM-generated, is the
+# same reasoning blocks/idor_probe.py's hand-built _IdorSpec entries use:
+# this file sends real network/filesystem traffic, so what it sends has to
+# be something a human actually read, not something an LLM improvised live.
+#
+# Both scripts are deliberately inert (they only set document.title) - this
+# probe proves "the server/renderer executes embedded script from an
+# uploaded file", which is the real vulnerability, without needing a
+# destructive payload to do it. If it fires, it only fires inside this run's
+# own Playwright-controlled browser context (checking our own seeded
+# account's view), never against a third party.
+CONTENT_SVG_XSS = "SIFTPIPE_CONTENT_SVG_XSS"
+CONTENT_GIF_JS_POLYGLOT = "SIFTPIPE_CONTENT_GIF_JS_POLYGLOT"
+
+_SVG_XSS_BYTES = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">'
+    b'<script>document.title="SIFTPIPE_XSS_MARKER_SVG"</script>'
+    b"</svg>"
+)
+
+# A real, minimal 1x1 transparent GIF (the same well-known tracking-pixel
+# bytes used across the web, here decoded from its standard base64 form
+# rather than hand-typed hex) with a <script> tag appended after the GIF's
+# own trailer byte (0x3B). This is the classic "GIF/JS polyglot" technique
+# (see e.g. OWASP's file-upload testing guide): an image decoder stops
+# reading at the trailer and never sees the trailing bytes, so the file is
+# a fully valid GIF - but a browser that gets tricked into rendering it as
+# HTML (e.g. because the server serves it without Content-Disposition or a
+# nosniff header) does not require a leading <html> tag to find and execute
+# a <script> tag anywhere in the byte stream, polyglot garbage included.
+_GIF_JS_POLYGLOT_BYTES = (
+    base64.b64decode("R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==")
+    + b"\n<script>document.title='SIFTPIPE_XSS_MARKER_GIF'</script>\n"
+)
+
+_CONTENT_UPLOAD_PAYLOADS = {
+    CONTENT_SVG_XSS: {"name": "probe.svg", "mimeType": "image/svg+xml", "buffer": _SVG_XSS_BYTES},
+    CONTENT_GIF_JS_POLYGLOT: {"name": "probe.gif", "mimeType": "image/gif", "buffer": _GIF_JS_POLYGLOT_BYTES},
+}
+
+
+def _file_upload_args(payload):
+    """
+    What to actually hand Playwright's set_input_files() for a file-type
+    attack target: one of the two hand-built content payloads above when
+    `payload` names one by its exact token, otherwise the original
+    filename-attack behavior unchanged - `payload` itself as the filename,
+    with the harmless dummy PNG bytes B7 has always sent (the attack is the
+    name, not the content, for every other file-upload payload).
+    """
+    return _CONTENT_UPLOAD_PAYLOADS.get(payload) or {
+        "name": payload,
+        "mimeType": "image/png",
+        "buffer": _DUMMY_PNG_BYTES,
+    }
+
 
 # Keyword match against name/id/placeholder first (more specific than the
 # HTML type, e.g. a plain text input named "phone"), falls back to the type
@@ -294,6 +364,22 @@ def _multipart_filenames(text, content_type):
     return names
 
 
+def _match_text_for_payload(payload):
+    """
+    What should actually show up in the real request body for this payload -
+    `payload` itself for every ordinary attack, but the real filename
+    ("probe.svg"/"probe.gif") for the two content-attack tokens, since
+    _file_upload_args() sends that filename over the wire, never the literal
+    token text. Without this, _request_carries_payload() would search a real
+    multipart body for the string "SIFTPIPE_CONTENT_SVG_XSS" and never find
+    it - found live verifying this feature against NaViQ's real upload
+    endpoint, where both attempts came back `inconclusive` for exactly that
+    reason before this existed.
+    """
+    content_args = _CONTENT_UPLOAD_PAYLOADS.get(payload)
+    return content_args["name"] if content_args else payload
+
+
 def _request_carries_payload(request, payload):
     """
     True only if this request's body, once decoded, holds the attempt's
@@ -304,7 +390,7 @@ def _request_carries_payload(request, payload):
     never be mistaken for the reply. Whole-value equality (not "contains"), so
     a short payload can't match by accident inside an unrelated field.
     """
-    want = _normalize_payload_text(payload or "")
+    want = _normalize_payload_text(_match_text_for_payload(payload) or "")
     if not want:
         return False
     try:
@@ -597,7 +683,7 @@ def _execute_one(
         page.goto(page_url, wait_until="domcontentloaded", timeout=15000)
         page.wait_for_selector(input_selector, timeout=8000)
         if field_type == "file":
-            page.set_input_files(input_selector, {"name": payload, "mimeType": "image/png", "buffer": _DUMMY_PNG_BYTES})
+            page.set_input_files(input_selector, _file_upload_args(payload))
         else:
             page.fill(input_selector, payload)
         _fill_sibling_fields(page, input_selector)

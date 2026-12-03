@@ -196,6 +196,7 @@ class FakePage:
         # filename parsing is proven directly against real multipart bytes in
         # TestMultipartFilenames/TestRequestCarriesPayload instead.
         self.last_filled = file_payload.get("name", "")
+        self.last_file_payload = file_payload
 
     def wait_for_load_state(self, state=None, timeout=None):
         pass
@@ -470,6 +471,42 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         # never be among them.
         self.assertNotIn(di._build_selector("fileUploadInput", None), fill_calls)
         self.assertEqual(page.last_filled, "../../etc/passwd")
+
+    def test_content_attack_token_reaches_set_input_files_as_real_bytes(self):
+        """End-to-end proof that B5's two content-attack tokens survive the
+        whole B7 loop and reach Playwright as the real SVG/GIF-polyglot
+        bytes (not as a literal filename called "SIFTPIPE_CONTENT_SVG_XSS")
+        - the unit-level proof is TestFileUploadArgs above; this is the
+        integration counterpart, same relationship as
+        test_file_upload_uses_set_input_files_not_fill() above has to
+        _multipart_filenames()."""
+        with open(self.validated_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "payloads": [
+                        {
+                            "page_url": "http://localhost:8065/upload",
+                            "field_id": "fileUploadInput",
+                            "field_type": "file",
+                            "target": "fileUploadInput",
+                            "payloads": [di.CONTENT_SVG_XSS],
+                        }
+                    ]
+                },
+                f,
+            )
+
+        page = FakePage([None, None])  # auth-probe + the one real payload, both timeouts
+
+        def fake_sync_playwright():
+            return FakeSyncPlaywright(page)
+
+        with patch.object(di, "sync_playwright", fake_sync_playwright):
+            result = di.run_payloads(self.validated_path, {})
+
+        self.assertEqual(result["total_executed"], 2)
+        self.assertEqual(page.last_file_payload["mimeType"], "image/svg+xml")
+        self.assertIn(b"<script>", page.last_file_payload["buffer"])
 
     def test_sql_error_response_is_detected_as_injection(self):
         responses = [
@@ -1211,6 +1248,57 @@ class TestMultipartFilenames(unittest.TestCase):
             "--XYZ--\r\n"
         )
         self.assertEqual(di._multipart_filenames(body, "multipart/form-data; boundary=XYZ"), ["one.txt", "two.txt"])
+
+
+class TestFileUploadArgs(unittest.TestCase):
+    """_file_upload_args() is the one place that decides what bytes/mimeType/
+    filename actually reach Playwright's set_input_files() for a file-upload
+    attack target - proven directly here, the same way _multipart_filenames()
+    above is proven directly rather than only through the full FakePage
+    integration path."""
+
+    def test_ordinary_filename_payload_is_unchanged_behavior(self):
+        args = di._file_upload_args("../../etc/passwd")
+        self.assertEqual(args, {"name": "../../etc/passwd", "mimeType": "image/png", "buffer": di._DUMMY_PNG_BYTES})
+
+    def test_svg_xss_token_selects_the_real_svg_bytes(self):
+        args = di._file_upload_args(di.CONTENT_SVG_XSS)
+        self.assertEqual(args["mimeType"], "image/svg+xml")
+        self.assertEqual(args["name"], "probe.svg")
+        self.assertIn(b"<script>", args["buffer"])
+        self.assertIn(b"SIFTPIPE_XSS_MARKER_SVG", args["buffer"])
+
+    def test_gif_js_polyglot_token_selects_a_valid_gif_with_appended_script(self):
+        args = di._file_upload_args(di.CONTENT_GIF_JS_POLYGLOT)
+        self.assertEqual(args["mimeType"], "image/gif")
+        self.assertEqual(args["name"], "probe.gif")
+        buffer = args["buffer"]
+        # Still a real GIF (correct magic bytes), not just raw script text -
+        # the whole point of this technique is that an image decoder reads
+        # a valid GIF and stops at the trailer, ignoring what follows.
+        self.assertTrue(buffer.startswith(b"GIF89a"))
+        self.assertIn(b"<script>", buffer)
+        self.assertIn(b"SIFTPIPE_XSS_MARKER_GIF", buffer)
+
+    def test_the_two_tokens_are_distinct_and_dont_collide_with_dummy_png(self):
+        svg = di._file_upload_args(di.CONTENT_SVG_XSS)
+        gif = di._file_upload_args(di.CONTENT_GIF_JS_POLYGLOT)
+        self.assertNotEqual(svg["buffer"], gif["buffer"])
+        self.assertNotEqual(svg["buffer"], di._DUMMY_PNG_BYTES)
+        self.assertNotEqual(gif["buffer"], di._DUMMY_PNG_BYTES)
+
+    def test_match_text_for_a_content_token_is_the_real_filename_sent(self):
+        """Regression test for a real bug found live against NaViQ: the
+        reply-matching mechanism used to search the request body for the
+        literal token text ("SIFTPIPE_CONTENT_SVG_XSS"), which never
+        appears on the wire - only "probe.svg" does, since that's the name
+        _file_upload_args() actually sends. Both live attempts came back
+        `inconclusive` because of this before the fix."""
+        self.assertEqual(di._match_text_for_payload(di.CONTENT_SVG_XSS), "probe.svg")
+        self.assertEqual(di._match_text_for_payload(di.CONTENT_GIF_JS_POLYGLOT), "probe.gif")
+
+    def test_match_text_for_an_ordinary_payload_is_unchanged(self):
+        self.assertEqual(di._match_text_for_payload("../../etc/passwd"), "../../etc/passwd")
 
 
 class TestReplyIsTiedToTheAttempt(unittest.TestCase):

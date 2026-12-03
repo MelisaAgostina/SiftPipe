@@ -683,6 +683,27 @@ class TestBuildPrompt(unittest.TestCase):
         prompt = gp.build_prompt(self._target, [], [])
         self.assertNotIn("FILE UPLOAD", prompt)
 
+    def test_file_field_prompt_offers_the_two_content_attack_tokens(self):
+        """The prompt's exact two token strings must be the same ones
+        blocks/dynamic_injector.py actually recognizes (CONTENT_SVG_XSS /
+        CONTENT_GIF_JS_POLYGLOT) - imported directly here, not re-typed, so
+        a future rename of either breaks this test immediately instead of
+        silently drifting (the same reasoning as the CWE-639 taxonomy gap
+        an earlier completeness test caught)."""
+        import blocks.dynamic_injector as di
+
+        file_target = dict(self._target, field_type="file")
+        prompt = gp.build_prompt(file_target, [], [])
+        self.assertIn(di.CONTENT_SVG_XSS, prompt)
+        self.assertIn(di.CONTENT_GIF_JS_POLYGLOT, prompt)
+
+    def test_non_file_field_is_not_offered_the_content_attack_tokens(self):
+        import blocks.dynamic_injector as di
+
+        prompt = gp.build_prompt(self._target, [], [])
+        self.assertNotIn(di.CONTENT_SVG_XSS, prompt)
+        self.assertNotIn(di.CONTENT_GIF_JS_POLYGLOT, prompt)
+
 
 class TestTryExtractPartialJson(unittest.TestCase):
     def test_recovers_payloads_array_from_truncated_json(self):
