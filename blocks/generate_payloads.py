@@ -164,6 +164,24 @@ def _taxonomy_rank(finding):
     return 2
 
 
+def _keyword_document_frequency(static_findings):
+    """How many distinct findings each keyword appears in, across each finding's
+    file path + vulnerability text. Lets find_related_static_findings() tell a
+    genuinely specific keyword (a filename, a rare word in a description) apart
+    from a structural one that recurs across most of the corpus (e.g. "channels",
+    present in nearly every Mattermost path under server/channels/) - real bug
+    found live reviewing B6 candidates: that one common word was spuriously
+    "relating" nearly every field on every page to the single real CWE-639
+    finding at server/channels/api4/post.go, copying its CWE tag onto unrelated
+    candidates (text boxes, chart contexts, account settings fields, ...)."""
+    freq = {}
+    for finding in static_findings:
+        text = normalize_text(finding.get("file", "")) + " " + normalize_text(finding.get("vulnerability", ""))
+        for kw in set(text.split()):
+            freq[kw] = freq.get(kw, 0) + 1
+    return freq
+
+
 def find_related_static_findings(dynamic_target, static_findings):
     if not static_findings:
         return []
@@ -179,11 +197,28 @@ def find_related_static_findings(dynamic_target, static_findings):
         if value:
             keywords.update(normalize_text(value).split())
 
+    # Drop keywords too common across the corpus to carry any discriminating
+    # signal, before matching - see _keyword_document_frequency(). Still an
+    # exact-match design (no fuzzy/embedding similarity introduced), just
+    # restricted to keywords specific enough to mean something.
+    # Floor of 2 keeps small corpora (a handful of findings, as in most tests
+    # and small targets) from having every keyword filtered out just because
+    # it happens to appear in "more than half" of a tiny set - the signal this
+    # is meant to catch is a token that recurs across a genuinely large,
+    # structurally-repetitive corpus (e.g. nearly every Mattermost finding
+    # living under server/channels/), not a coincidence of a small sample.
+    freq = _keyword_document_frequency(static_findings)
+    generic_threshold = max(2, len(static_findings) // 2)
+    specific_keywords = {kw for kw in keywords if freq.get(kw, 0) <= generic_threshold}
+
+    if not specific_keywords:
+        return []
+
     matches = []
     for finding in static_findings:
         file_text = normalize_text(finding.get("file", ""))
         vuln_text = normalize_text(finding.get("vulnerability", ""))
-        if any(kw in file_text or kw in vuln_text for kw in keywords):
+        if any(kw in file_text or kw in vuln_text for kw in specific_keywords):
             matches.append(finding)
 
     # Route relevance ranking through B9's taxonomy engine (blocks/taxonomy.py)
