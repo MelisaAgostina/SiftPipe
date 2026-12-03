@@ -9,7 +9,7 @@ from blocks.idor_probe import build_idor_probe_group
 from blocks.llm import call_llm_json
 from blocks.payload_filter import filter_group
 from blocks.targets import MATTERMOST, result_path
-from blocks.taxonomy import infer_taxonomy
+from blocks.taxonomy import cwe_info, infer_taxonomy, owasp_name
 
 RESULTS_DIR = "results"
 
@@ -311,10 +311,42 @@ def find_related_static_findings(
     return matches
 
 
+# Used only when no related finding resolves to any real weakness signal at
+# all (no related findings, or infer_taxonomy() can't place the top match) -
+# the original fixed checklist, kept as a safe baseline rather than narrowing
+# on a guess.
+_GENERIC_ATTACK_RULE = "- Cover: XSS, SQLi, command injection, path traversal, auth bypass."
+
+# Used whenever a weakness was identified, in any of the three ways below -
+# asks the model to reason from the real weakness definition (taxonomy.py's
+# CWE_CATALOG description, or failing that the OWASP category name, or
+# failing that just the bare CWE id) instead of a canned "Focus on X" line
+# this file would have to hand-maintain per CWE. See build_prompt()'s context
+# lines for what precedes this rule in the prompt.
+_REASONING_ATTACK_RULE = (
+    "- Base the 5 payloads on the weakness named above: decide for yourself which attack "
+    "technique(s) actually test that specific weakness on this field, rather than following "
+    "a fixed checklist. Only fall back to generic XSS/SQLi/path-traversal/command-injection/"
+    "auth-bypass attempts if none of them genuinely fit."
+)
+
+
 def build_prompt(dynamic_target, related_findings, static_findings):
     """
     Constrained prompt: asks for exactly 5 payloads in a compact JSON structure.
     Keeping the output small prevents truncation.
+
+    When a related static finding resolves to a known weakness (see
+    infer_taxonomy()), the prompt includes that weakness's own definition and
+    asks the model to reason out which attack technique(s) actually test it,
+    instead of handing every field the same fixed five-type checklist
+    regardless of what's suspected there. This is what lets a field matched
+    to one of the still-untested Mattermost CWE-639 IDOR findings get
+    payloads aimed at identifier/ownership substitution instead of four
+    mostly-irrelevant attack types eating into the 5-payload budget - without
+    hardcoding a guidance sentence per CWE here, since the model reasons from
+    the real MITRE description (or the OWASP category name, or just the CWE
+    id, in that order of preference) instead.
     """
     context_lines = [
         f"Target input: {dynamic_target['target']}",
@@ -324,16 +356,37 @@ def build_prompt(dynamic_target, related_findings, static_findings):
         "",
     ]
 
+    weakness_known = False
     if related_findings:
         context_lines.append("Related static findings:")
         for f in related_findings[:2]:  # limit to 2 to keep prompt short
             context_lines.append(f"  - {f.get('vulnerability')} ({f.get('confidence')})")
+
         target_taxonomy = infer_taxonomy(related_findings[0])
-        if target_taxonomy["cwe_id"]:
-            context_lines.append(
-                f"Likely relevant: {target_taxonomy['cwe_id']} "
-                f"(OWASP {target_taxonomy['owasp_category']}) — weight the 5 payloads toward this class."
-            )
+        cwe_id, owasp_category = target_taxonomy["cwe_id"], target_taxonomy["owasp_category"]
+        info = cwe_info(cwe_id) if cwe_id else None
+        category_name = owasp_name(owasp_category) if owasp_category else None
+
+        if info:
+            label = f"{cwe_id} - {info['name']}"
+            if category_name:
+                label += f" (OWASP {owasp_category} - {category_name})"
+            context_lines.append(f"Likely weakness: {label}.")
+            context_lines.append(f"Weakness definition: {info['description']}")
+            weakness_known = True
+        elif category_name:
+            # cwe_id either wasn't resolved or isn't in CWE_CATALOG, but the
+            # finding's own owasp_category still is - a coarser, still real
+            # signal to reason from.
+            context_lines.append(f"Likely weakness category: OWASP {owasp_category} - {category_name}.")
+            weakness_known = True
+        elif cwe_id:
+            # A cwe_id infer_taxonomy() resolved but outside this file's
+            # curated catalog (CWE_CATALOG is a subset, not the full MITRE
+            # list) - still real signal, so pass the id through and let the
+            # model reason from its own knowledge of it instead of discarding it.
+            context_lines.append(f"Likely weakness: {cwe_id} (not in this pipeline's curated catalog).")
+            weakness_known = True
     elif static_findings:
         context_lines.append("General static context:")
         for f in static_findings[:2]:
@@ -351,7 +404,7 @@ def build_prompt(dynamic_target, related_findings, static_findings):
             "",
             "Rules:",
             "- Exactly 5 short attack strings in the payloads array.",
-            "- Cover: XSS, SQLi, command injection, path traversal, auth bypass.",
+            _REASONING_ATTACK_RULE if weakness_known else _GENERIC_ATTACK_RULE,
             "- Strings only — no nested objects.",
             "- No explanation outside the JSON.",
         ]

@@ -588,6 +588,81 @@ class TestRecurringFieldIds(unittest.TestCase):
         self.assertEqual(gp._recurring_field_ids(targets), set())
 
 
+class TestBuildPrompt(unittest.TestCase):
+    """
+    build_prompt()'s "Rules:" section always asked for the same fixed five
+    attack types, whatever the field actually was - noted live but never
+    fixed in session #2. Now, when infer_taxonomy() resolves a real weakness
+    from the related finding, the prompt gives the model that weakness's own
+    definition (taxonomy.py's CWE_CATALOG description, or the OWASP category
+    name) and asks it to reason out which attack technique(s) actually test
+    it - no hardcoded per-CWE guidance sentence to maintain, and it still
+    works for a CWE outside the curated catalog by naming the id and letting
+    the model use its own knowledge. An unresolvable match or no match at all
+    keeps the original generic checklist, so coverage never narrows on a guess.
+    """
+
+    _target = {
+        "target": "form field 'x' on page 'p'",
+        "page_url": "http://x/p",
+        "field_id": "x",
+        "field_type": "text",
+    }
+
+    def test_no_related_findings_uses_the_generic_line(self):
+        prompt = gp.build_prompt(self._target, [], [])
+        self.assertIn("- Cover: XSS, SQLi, command injection, path traversal, auth bypass.", prompt)
+
+    def test_an_unresolvable_related_finding_uses_the_generic_line(self):
+        """A finding infer_taxonomy() can't place at all (no cwe_id, no
+        owasp_category, free text outside LABEL_TO_CWE) must not narrow
+        coverage on nothing."""
+        findings = [{"file": "x.go", "vulnerability": "Something Unrecognized"}]
+        prompt = gp.build_prompt(self._target, findings, findings)
+        self.assertIn("- Cover: XSS, SQLi, command injection, path traversal, auth bypass.", prompt)
+
+    def test_a_sqli_finding_includes_its_real_weakness_definition(self):
+        findings = [{"file": "x.go", "vulnerability": "Injection", "cwe_id": "CWE-89"}]
+        prompt = gp.build_prompt(self._target, findings, findings)
+        self.assertNotIn("- Cover: XSS, SQLi, command injection, path traversal, auth bypass.", prompt)
+        # The real MITRE description text (taxonomy.py's CWE_CATALOG), not a
+        # canned guidance sentence written per-CWE in this file.
+        self.assertIn("SQL command", prompt)
+        self.assertIn("decide", prompt.lower())
+
+    def test_an_idor_finding_includes_its_real_weakness_definition(self):
+        """The case this change was made for: a field tied to one of the
+        still-untested Mattermost CWE-639 findings should get the real IDOR
+        weakness definition and be asked to reason from it, rather than
+        getting four unrelated attack types diluting the 5-slot budget."""
+        findings = [{"file": "post.go", "vulnerability": "IDOR", "cwe_id": "CWE-639"}]
+        prompt = gp.build_prompt(self._target, findings, findings)
+        self.assertNotIn("- Cover: XSS, SQLi, command injection, path traversal, auth bypass.", prompt)
+        self.assertIn("modifying the key value", prompt)
+
+    def test_an_owasp_only_match_still_gets_reasoning_context(self):
+        """infer_taxonomy() can resolve an owasp_category with no cwe_id at
+        all (a finding carrying only a category field) - that's still a
+        real, if coarser, signal and should get reasoning context too."""
+        findings = [{"file": "x.go", "vulnerability": "Something Unrecognized", "owasp_category": "A01"}]
+        prompt = gp.build_prompt(self._target, findings, findings)
+        self.assertNotIn("- Cover: XSS, SQLi, command injection, path traversal, auth bypass.", prompt)
+        self.assertIn("Broken Access Control", prompt)
+
+    def test_a_cwe_outside_the_curated_catalog_still_gets_reasoning_context(self):
+        """infer_taxonomy() resolving a cwe_id doesn't require cwe_info() to
+        recognize it (CWE_CATALOG is a curated subset) - the id itself is
+        still passed through rather than silently falling back to generic."""
+        findings = [{"file": "x.go", "vulnerability": "Something Unrecognized", "cwe_id": "CWE-99999"}]
+        prompt = gp.build_prompt(self._target, findings, findings)
+        self.assertNotIn("- Cover: XSS, SQLi, command injection, path traversal, auth bypass.", prompt)
+        self.assertIn("CWE-99999", prompt)
+
+    def test_prompt_still_asks_for_exactly_five_payloads(self):
+        prompt = gp.build_prompt(self._target, [], [])
+        self.assertIn("- Exactly 5 short attack strings in the payloads array.", prompt)
+
+
 class TestTryExtractPartialJson(unittest.TestCase):
     def test_recovers_payloads_array_from_truncated_json(self):
         truncated = '{"target": "x", "payloads": ["<script>alert(1)</script>", "\' OR 1=1'
@@ -692,6 +767,30 @@ class TestGeneratePayloads(unittest.TestCase):
         item = output["payloads"][0]
         self.assertEqual(item["cwe_id"], "CWE-89")
         self.assertEqual(item["owasp_category"], "A05")
+
+    @patch.object(gp, "ask_llm")
+    def test_an_idor_finding_tags_the_target_with_its_owasp_category(self, mock_ask_llm):
+        """CWE-639 (the IDOR finding type that drives most of this pipeline's
+        Mattermost/NaViQ results) was missing from taxonomy.py's catalog, so
+        a matched CWE-639 finding resolved cwe_id correctly but silently left
+        owasp_category at None. Added alongside this change."""
+        with open("results/mattermost_B3_static.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "findings": [
+                        {"file": "query.go", "vulnerability": "IDOR", "confidence": "high", "cwe_id": "CWE-639"},
+                    ]
+                },
+                f,
+            )
+
+        mock_ask_llm.return_value = {"payloads": ["x"], "rationale": "test"}
+
+        output = gp.generate_payloads(client=object())
+
+        item = output["payloads"][0]
+        self.assertEqual(item["cwe_id"], "CWE-639")
+        self.assertEqual(item["owasp_category"], "A01")
 
     @patch.object(gp, "ask_llm")
     def test_a_compose_box_on_every_channel_page_is_not_tagged_from_static_findings(self, mock_ask_llm):

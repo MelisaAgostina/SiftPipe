@@ -37,6 +37,16 @@ class TestCweInfoAndOwaspName(unittest.TestCase):
     def test_unknown_owasp_category_returns_none(self):
         self.assertIsNone(owasp_name("A99"))
 
+    def test_cwe_639_idor_is_in_the_catalog(self):
+        """CWE-639 (IDOR) is the finding type that drives most of this
+        pipeline's real Mattermost/NaViQ results, but was missing from the
+        catalog - a matched CWE-639 finding resolved cwe_id correctly via
+        infer_taxonomy() (the finding carries it explicitly) but always left
+        owasp_category at None since cwe_info() found nothing."""
+        info = cwe_info("CWE-639")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["owasp"], "A01")
+
 
 class TestInferTaxonomy(unittest.TestCase):
     """
