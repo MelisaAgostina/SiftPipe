@@ -18,6 +18,7 @@ env/
 
 # Personal Claude Code instructions (not shared with the team)
 CLAUDE.local.md
+/Claude outputs
 
 docs_backup/
 db_backups/

@@ -67,12 +67,87 @@ def _idor_env():
     return email, username, password, channel
 
 
+def _get_or_create_user(session, headers, user_payload):
+    """
+    Reuses an existing account instead of crashing on it - the actual bug
+    carried unfixed since session #1 ("seed.py non-idempotency"): POST
+    /users rejects a duplicate email/username outright (a real
+    unique-constraint violation), so running this script twice against data
+    a previous run already created used to abort on account A's own
+    creation, before anything else ever ran. Looked up by username
+    (GET /users/username/{username}), Mattermost's own direct lookup for
+    this - username, not email, because that's the uniqueness key this
+    project's seed data is actually keyed on everywhere else (MM_SEED_USERNAME).
+    """
+    existing = session.get(f"{BASE_URL}/users/username/{user_payload['username']}", headers=headers)
+    if existing.status_code == 200:
+        return existing.json()["id"]
+    created = session.post(f"{BASE_URL}/users", json=user_payload, headers=headers)
+    created.raise_for_status()
+    return created.json()["id"]
+
+
+def _get_or_create_team(session, headers, team_payload):
+    """Same idempotency fix as _get_or_create_user(), for POST /teams."""
+    existing = session.get(f"{BASE_URL}/teams/name/{team_payload['name']}", headers=headers)
+    if existing.status_code == 200:
+        return existing.json()["id"]
+    created = session.post(f"{BASE_URL}/teams", json=team_payload, headers=headers)
+    created.raise_for_status()
+    return created.json()["id"]
+
+
+def _get_or_create_channel(session, headers, team_id, channel_payload):
+    """Same idempotency fix as _get_or_create_user(), for POST /channels.
+    channel_payload is given team_id here (not mutated by the caller first)
+    so a cache hit never needs it at all."""
+    name = channel_payload["name"]
+    existing = session.get(f"{BASE_URL}/teams/{team_id}/channels/name/{name}", headers=headers)
+    if existing.status_code == 200:
+        return existing.json()["id"]
+    created = session.post(f"{BASE_URL}/channels", json={**channel_payload, "team_id": team_id}, headers=headers)
+    created.raise_for_status()
+    return created.json()["id"]
+
+
+def _get_or_create_webhook(session, headers, team_id, channel_id, owner_user_id, display_name):
+    """
+    Same idempotency goal as the three helpers above, but incoming webhooks
+    have no name-based uniqueness constraint at all - calling POST
+    /hooks/incoming twice never crashes, it just creates a second, orphaned
+    webhook with the same display_name every run. Listed and matched by
+    (display_name, owner) instead, so a second run reuses the one this
+    script already created rather than accumulating duplicates indefinitely.
+    A hit requires matching *both* fields: a real deployment could have an
+    unrelated webhook that happens to share this display_name, and matching
+    on name alone could silently reuse someone else's hook.
+    """
+    existing = session.get(f"{BASE_URL}/hooks/incoming", params={"team_id": team_id}, headers=headers)
+    if existing.status_code == 200:
+        for hook in existing.json():
+            if hook.get("display_name") == display_name and hook.get("user_id") == owner_user_id:
+                return hook["id"]
+    created = session.post(
+        f"{BASE_URL}/hooks/incoming",
+        json={"channel_id": channel_id, "display_name": display_name, "user_id": owner_user_id},
+        headers=headers,
+    )
+    created.raise_for_status()
+    return created.json()["id"]
+
+
 MESSAGE = "¡Hola! Este es un mensaje semilla inyectado por el orquestador Python."
 
 # Fixed, distinctive marker posted into account A's private channel so B7's
 # live IDOR probe can tell "I'm reading A's private post" apart from any
 # other content a real deployment might already have in Mattermost.
 IDOR_PROBE_MARKER = "siftpipe-idor-probe-marker"
+
+# Same idea, for the second, independent IDOR probe (webhook.go) added
+# alongside this const: a distinctive incoming-webhook display name so the
+# live probe can tell "I'm reading A's webhook" apart from anything else
+# already configured on a real deployment.
+IDOR_PROBE_WEBHOOK_MARKER = "siftpipe-idor-probe-webhook-marker"
 
 
 def seed_mattermost():
@@ -86,15 +161,17 @@ def seed_mattermost():
     headers = {"Authorization": f"Bearer {token}"}
 
     print("2. Creando usuario no-admin...")
-    user_res = session.post(f"{BASE_URL}/users", json=NEW_USER, headers=headers)
-    user_res.raise_for_status()
-    user_id = user_res.json().get("id")
+    user_id = _get_or_create_user(session, headers, NEW_USER)
 
     print("3. Creando equipo de prueba...")
-    team_res = session.post(f"{BASE_URL}/teams", json=NEW_TEAM, headers=headers)
-    team_res.raise_for_status()
-    team_id = team_res.json().get("id")
+    team_id = _get_or_create_team(session, headers, NEW_TEAM)
 
+    # Membership-add and post-create never needed the get-or-create fix:
+    # confirmed directly against Mattermost's own source (app/teams/teams.go,
+    # app/channel.go's addUserToChannel) that re-adding an existing member is
+    # already a no-op there, not an error - and creating a post never
+    # conflicts on duplicate content. Unlike user/team/channel creation,
+    # these are safe to call again exactly as they always were.
     print("4. Vinculando usuario al equipo...")
     member_res = session.post(
         f"{BASE_URL}/teams/{team_id}/members", json={"team_id": team_id, "user_id": user_id}, headers=headers
@@ -102,10 +179,7 @@ def seed_mattermost():
     member_res.raise_for_status()
 
     print("5. Creando canal...")
-    NEW_CHANNEL["team_id"] = team_id
-    channel_res = session.post(f"{BASE_URL}/channels", json=NEW_CHANNEL, headers=headers)
-    channel_res.raise_for_status()
-    channel_id = channel_res.json().get("id")
+    channel_id = _get_or_create_channel(session, headers, team_id, NEW_CHANNEL)
 
     print("6. Vinculando usuario al canal...")
     channel_member_res = session.post(
@@ -143,14 +217,10 @@ def seed_mattermost():
     }
 
     print("8. Creando segunda cuenta (usuario B) para la prueba IDOR...")
-    user_b_res = session.post(f"{BASE_URL}/users", json=new_user_b, headers=headers)
-    user_b_res.raise_for_status()
+    _get_or_create_user(session, headers, new_user_b)
 
     print("9. Creando canal privado de A para la prueba IDOR...")
-    new_idor_channel["team_id"] = team_id
-    idor_channel_res = session.post(f"{BASE_URL}/channels", json=new_idor_channel, headers=headers)
-    idor_channel_res.raise_for_status()
-    idor_channel_id = idor_channel_res.json().get("id")
+    idor_channel_id = _get_or_create_channel(session, headers, team_id, new_idor_channel)
 
     print("10. Vinculando únicamente al usuario A al canal privado...")
     idor_channel_member_res = session.post(
@@ -163,10 +233,38 @@ def seed_mattermost():
     idor_post_res = session.post(f"{BASE_URL}/posts", json=idor_post_data, headers=headers)
     idor_post_res.raise_for_status()
 
+    seed_data = {"user_id": user_id, "channel_id": idor_channel_id, "post_text": IDOR_PROBE_MARKER}
+
+    # Second, independent IDOR-probe target (api4/webhook.go's
+    # getIncomingHook): an incoming webhook owned by account A, in the
+    # ordinary public channel (not the private one above - this finding's
+    # own ownership check doesn't depend on channel membership). Created by
+    # the admin session with user_id set to account A's id, so account A
+    # "owns" it (api4/webhook.go's createIncomingHook lets the creating
+    # session hand ownership to another user id, which a System Admin
+    # session is always permitted to do) without account A needing any
+    # webhook-management permission of its own.
+    #
+    # Deliberately optional and separately-failing: a box with
+    # EnableIncomingWebhooks=false (or any other reason this specific call
+    # fails) must not abort the rest of seeding - it just means this run's
+    # idor_seed.json has no hook_id/webhook_marker, so B5's
+    # "mattermost_incoming_webhook" IDOR-probe spec has nothing to build
+    # from this run (treated the same as "setup hasn't run for this
+    # candidate", not an error) - the post.go probe above is unaffected.
+    print("12. Creando un incoming webhook propiedad de la cuenta A para la segunda prueba IDOR...")
+    try:
+        seed_data["hook_id"] = _get_or_create_webhook(
+            session, headers, team_id, channel_id, user_id, IDOR_PROBE_WEBHOOK_MARKER
+        )
+        seed_data["webhook_marker"] = IDOR_PROBE_WEBHOOK_MARKER
+    except requests.RequestException as e:
+        print(f"[seed] Omitiendo la segunda prueba IDOR (incoming webhook) - no bloqueante: {e}")
+
     seed_path = idor_seed_path("mattermost")
     os.makedirs(os.path.dirname(seed_path), exist_ok=True)
     with open(seed_path, "w", encoding="utf-8") as f:
-        json.dump({"user_id": user_id, "channel_id": idor_channel_id, "post_text": IDOR_PROBE_MARKER}, f)
+        json.dump(seed_data, f)
 
     print("Seed script finished successfully. Environment ready for Playwright.")
 

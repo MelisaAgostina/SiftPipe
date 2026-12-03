@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -97,6 +98,75 @@ _DUMMY_PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
     b"\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
 )
+
+# Content-based file-upload attack payloads (CWE-434/CWE-79: the upload is
+# well-formed under its declared type, but a reader that trusts that type
+# without sanitizing content executes the embedded script). Unlike the
+# filename-shaped attacks above (where only the *name* matters and the bytes
+# stay an inert placeholder), these two the bytes themselves ARE the attack -
+# so, unlike every other payload class in this file, they are not built from
+# build_prompt()'s free-form LLM output. generate_payloads.py's
+# _FILE_UPLOAD_ATTACK_RULE instead asks the model for one of these two exact,
+# exact-vocabulary token strings when (and only when) the weakness actually
+# concerns file *content* validation rather than the filename - the model
+# picks *whether* this attack class fits, never *what bytes* get sent.
+# Keeping the bytes hand-built and reviewed here, not LLM-generated, is the
+# same reasoning blocks/idor_probe.py's hand-built _IdorSpec entries use:
+# this file sends real network/filesystem traffic, so what it sends has to
+# be something a human actually read, not something an LLM improvised live.
+#
+# Both scripts are deliberately inert (they only set document.title) - this
+# probe proves "the server/renderer executes embedded script from an
+# uploaded file", which is the real vulnerability, without needing a
+# destructive payload to do it. If it fires, it only fires inside this run's
+# own Playwright-controlled browser context (checking our own seeded
+# account's view), never against a third party.
+CONTENT_SVG_XSS = "SIFTPIPE_CONTENT_SVG_XSS"
+CONTENT_GIF_JS_POLYGLOT = "SIFTPIPE_CONTENT_GIF_JS_POLYGLOT"
+
+_SVG_XSS_BYTES = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">'
+    b'<script>document.title="SIFTPIPE_XSS_MARKER_SVG"</script>'
+    b"</svg>"
+)
+
+# A real, minimal 1x1 transparent GIF (the same well-known tracking-pixel
+# bytes used across the web, here decoded from its standard base64 form
+# rather than hand-typed hex) with a <script> tag appended after the GIF's
+# own trailer byte (0x3B). This is the classic "GIF/JS polyglot" technique
+# (see e.g. OWASP's file-upload testing guide): an image decoder stops
+# reading at the trailer and never sees the trailing bytes, so the file is
+# a fully valid GIF - but a browser that gets tricked into rendering it as
+# HTML (e.g. because the server serves it without Content-Disposition or a
+# nosniff header) does not require a leading <html> tag to find and execute
+# a <script> tag anywhere in the byte stream, polyglot garbage included.
+_GIF_JS_POLYGLOT_BYTES = (
+    base64.b64decode("R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==")
+    + b"\n<script>document.title='SIFTPIPE_XSS_MARKER_GIF'</script>\n"
+)
+
+_CONTENT_UPLOAD_PAYLOADS = {
+    CONTENT_SVG_XSS: {"name": "probe.svg", "mimeType": "image/svg+xml", "buffer": _SVG_XSS_BYTES},
+    CONTENT_GIF_JS_POLYGLOT: {"name": "probe.gif", "mimeType": "image/gif", "buffer": _GIF_JS_POLYGLOT_BYTES},
+}
+
+
+def _file_upload_args(payload):
+    """
+    What to actually hand Playwright's set_input_files() for a file-type
+    attack target: one of the two hand-built content payloads above when
+    `payload` names one by its exact token, otherwise the original
+    filename-attack behavior unchanged - `payload` itself as the filename,
+    with the harmless dummy PNG bytes B7 has always sent (the attack is the
+    name, not the content, for every other file-upload payload).
+    """
+    return _CONTENT_UPLOAD_PAYLOADS.get(payload) or {
+        "name": payload,
+        "mimeType": "image/png",
+        "buffer": _DUMMY_PNG_BYTES,
+    }
+
 
 # Keyword match against name/id/placeholder first (more specific than the
 # HTML type, e.g. a plain text input named "phone"), falls back to the type
@@ -243,14 +313,22 @@ def _json_string_values(obj, depth=0):
             yield from _json_string_values(value, depth)
 
 
-def _multipart_text_values(text, content_type):
-    """Text of each part of a multipart/form-data body (best effort)."""
+def _multipart_boundary(text, content_type):
+    """The "--boundary" delimiter string multipart/form-data parts were split
+    on, or None if `text` isn't multipart at all - shared by
+    _multipart_text_values() and _multipart_filenames()."""
     match = re.search(r"boundary=([^;]+)", content_type or "", re.IGNORECASE)
     if match:
-        boundary = "--" + match.group(1).strip().strip('"')
-    elif text.startswith("--"):
-        boundary = text.split("\r\n", 1)[0].strip()
-    else:
+        return "--" + match.group(1).strip().strip('"')
+    if text.startswith("--"):
+        return text.split("\r\n", 1)[0].strip()
+    return None
+
+
+def _multipart_text_values(text, content_type):
+    """Text of each part of a multipart/form-data body (best effort)."""
+    boundary = _multipart_boundary(text, content_type)
+    if boundary is None:
         return []
     values = []
     for part in text.split(boundary):
@@ -258,6 +336,48 @@ def _multipart_text_values(text, content_type):
             continue
         values.append(part.split("\r\n\r\n", 1)[1].rstrip("\r\n").removesuffix("--").rstrip("\r\n"))
     return values
+
+
+def _multipart_filenames(text, content_type):
+    """
+    The filename="..." of each file part of a multipart/form-data body (best
+    effort) - the counterpart to _multipart_text_values() for a file-upload
+    attempt, where the attempt's payload is the chosen filename, not a text
+    field's value. Without this, _request_carries_payload() could never tie
+    a file-upload submission back to its attempt (the filename lives in the
+    part's Content-Disposition header, before the "\r\n\r\n" split
+    _multipart_text_values() reads after - a file part's value there is the
+    uploaded bytes, not the name), so every file-upload result would read as
+    an unverifiable "error", never a real confirmed/discarded.
+    """
+    boundary = _multipart_boundary(text, content_type)
+    if boundary is None:
+        return []
+    names = []
+    for part in text.split(boundary):
+        if "\r\n\r\n" not in part:
+            continue
+        header_section = part.split("\r\n\r\n", 1)[0]
+        match = re.search(r'filename="([^"]*)"', header_section)
+        if match:
+            names.append(match.group(1))
+    return names
+
+
+def _match_text_for_payload(payload):
+    """
+    What should actually show up in the real request body for this payload -
+    `payload` itself for every ordinary attack, but the real filename
+    ("probe.svg"/"probe.gif") for the two content-attack tokens, since
+    _file_upload_args() sends that filename over the wire, never the literal
+    token text. Without this, _request_carries_payload() would search a real
+    multipart body for the string "SIFTPIPE_CONTENT_SVG_XSS" and never find
+    it - found live verifying this feature against NaViQ's real upload
+    endpoint, where both attempts came back `inconclusive` for exactly that
+    reason before this existed.
+    """
+    content_args = _CONTENT_UPLOAD_PAYLOADS.get(payload)
+    return content_args["name"] if content_args else payload
 
 
 def _request_carries_payload(request, payload):
@@ -270,7 +390,7 @@ def _request_carries_payload(request, payload):
     never be mistaken for the reply. Whole-value equality (not "contains"), so
     a short payload can't match by accident inside an unrelated field.
     """
-    want = _normalize_payload_text(payload or "")
+    want = _normalize_payload_text(_match_text_for_payload(payload) or "")
     if not want:
         return False
     try:
@@ -292,6 +412,7 @@ def _request_carries_payload(request, payload):
         pass
     candidates.extend(value for _key, value in parse_qsl(text, keep_blank_values=True))
     candidates.extend(_multipart_text_values(text, content_type))
+    candidates.extend(_multipart_filenames(text, content_type))
 
     for candidate in candidates:
         if _normalize_payload_text(candidate) == want:
@@ -499,7 +620,9 @@ def _submit(page, input_selector):
     page.keyboard.press("Enter")
 
 
-def _execute_one(browser, storage_state, page_url, input_selector, payload, pid, target_profile, run_id):
+def _execute_one(
+    browser, storage_state, page_url, input_selector, payload, pid, target_profile, run_id, field_type=None
+):
     """
     Runs one payload in its own browser context — logged in via `storage_state`
     captured once at the start of the run, instead of a fresh login — so each
@@ -511,6 +634,15 @@ def _execute_one(browser, storage_state, page_url, input_selector, payload, pid,
     before the payload field is ever really processed), submit it (_submit()
     — a real button when the field is inside a <form>, Enter otherwise) and
     capture the resulting response.
+
+    field_type == "file": the target field itself is a file upload, so
+    `payload` (build_prompt()'s filename-shaped string — see
+    generate_payloads.py's _FILE_UPLOAD_ATTACK_RULE) is sent as the
+    uploaded file's *name* via set_input_files(), not as fill() text, which
+    Playwright flatly refuses on a file input ("Input of type "file" cannot
+    be filled"). The uploaded bytes stay the same harmless placeholder
+    _fill_sibling_fields() already uses for a file field that isn't the
+    target - only the name is the attack.
     Uses page.expect_response() scoped to the submit action itself, instead
     of a page-wide listener + fixed sleep — that gave no real correlation
     between "this payload's submission" and "whatever same-origin response
@@ -550,7 +682,10 @@ def _execute_one(browser, storage_state, page_url, input_selector, payload, pid,
     try:
         page.goto(page_url, wait_until="domcontentloaded", timeout=15000)
         page.wait_for_selector(input_selector, timeout=8000)
-        page.fill(input_selector, payload)
+        if field_type == "file":
+            page.set_input_files(input_selector, _file_upload_args(payload))
+        else:
+            page.fill(input_selector, payload)
         _fill_sibling_fields(page, input_selector)
 
         try:
@@ -836,12 +971,8 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                 target = item.get("target") or page_url
                 field_id = item.get("field_id")
                 field_name = item.get("field_name")
+                field_type = item.get("field_type")
                 payload_list = item.get("payloads") or []
-
-                # ── Skip file inputs — needs set_input_files(), deferred to later sprint ──
-                if field_id == "fileUploadInput":
-                    print(f"[B7] Skipping fileUploadInput at {page_url} (requires set_input_files)")
-                    continue
 
                 selector = _build_selector(field_id, field_name)
 
@@ -859,9 +990,16 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                 # open endpoints, same as every other rule-based B7 detection.
                 total += 1
                 anon_pid = f"{idx}_anon"
+                # A file field still needs a filename-shaped probe value
+                # (set_input_files() is keyed by _execute_one's own
+                # field_type branch, not by what this string looks like) -
+                # ".png" keeps it a plausible upload rather than an
+                # extension-less name some validators reject outright before
+                # the access-control question is even reached.
+                anon_probe_value = "siftpipe_probe.png" if field_type == "file" else "siftpipe_probe"
                 print(f"[B7] [{anon_pid}] auth-probe {field_id or selector} @ {page_url}")
                 anon_r = _execute_one(
-                    browser, None, page_url, selector, "siftpipe_probe", anon_pid, target_profile, run_id
+                    browser, None, page_url, selector, anon_probe_value, anon_pid, target_profile, run_id, field_type
                 )
                 anon_status = anon_r.get("status_code")
                 if anon_status is not None and 200 <= anon_status < 300 and anon_r.get("reply_verified"):
@@ -872,7 +1010,7 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                         "target": target,
                         "endpoint": page_url,
                         "field_id": field_id,
-                        "payload": "siftpipe_probe",
+                        "payload": anon_probe_value,
                         "static_finding_id": item.get("static_finding_id"),
                         "vulnerability": "Broken_Access_Control",
                         "cwe_id": vuln_taxonomy["cwe_id"],
@@ -898,7 +1036,7 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                     print(f"[B7] [{pid}] {field_id or selector} @ {page_url} | {repr(payload)[:60]}")
 
                     raw_r = _execute_one(
-                        browser, storage_state, page_url, selector, payload, pid, target_profile, run_id
+                        browser, storage_state, page_url, selector, payload, pid, target_profile, run_id, field_type
                     )
 
                     # ── Detection rules ──

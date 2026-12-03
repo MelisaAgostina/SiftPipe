@@ -91,43 +91,137 @@ class TestBuildIdorProbeGroup(unittest.TestCase):
         "cwe_id": "CWE-639",
     }
 
-    def test_returns_none_without_a_matching_static_finding(self):
+    def test_returns_no_groups_without_a_matching_static_finding(self):
         self._write_seed()
-        self.assertIsNone(idor.build_idor_probe_group([], None))
+        self.assertEqual(idor.build_idor_probe_group([], None), [])
 
-    def test_returns_none_without_seed_data(self):
+    def test_returns_no_groups_without_seed_data(self):
         findings = [dict(self._FINDING)]
-        self.assertIsNone(idor.build_idor_probe_group(findings, None))
+        self.assertEqual(idor.build_idor_probe_group(findings, None), [])
 
     def test_group_carries_the_static_finding_id_and_marks_its_mechanism(self):
         self._write_seed()
         findings = [dict(self._FINDING)]
-        group = idor.build_idor_probe_group(findings, None)
+        groups = idor.build_idor_probe_group(findings, None)
         from blocks.finding_ids import static_finding_id
 
+        # Webhook seed keys aren't written by _write_seed() here, so only the
+        # post.go spec builds - the webhook spec's own coverage lives in
+        # TestBuildMattermostWebhookIdorProbeGroup below.
+        self.assertEqual(len(groups), 1)
+        group = groups[0]
         self.assertEqual(group["mechanism"], "idor_probe")
+        self.assertEqual(group["idor_spec"], "mattermost_post_unread")
         self.assertEqual(group["static_finding_id"], static_finding_id(findings[0]))
         self.assertEqual(group["field_id"], None)
         self.assertIn("userA123", group["page_url"])
         self.assertIn("chanA456", group["page_url"])
         self.assertEqual(len(group["payloads"]), 1)
 
-    def test_malformed_seed_json_returns_none_without_raising(self):
+    def test_malformed_seed_json_returns_no_groups_without_raising(self):
         self._write_seed(content='{"user_id": "userA123", "channel_id": ')  # truncated JSON
         findings = [dict(self._FINDING)]
-        self.assertIsNone(idor.build_idor_probe_group(findings, None))
+        self.assertEqual(idor.build_idor_probe_group(findings, None), [])
 
-    def test_seed_missing_user_id_returns_none_without_raising(self):
+    def test_seed_missing_user_id_returns_no_groups_without_raising(self):
         self._write_seed(content='{"channel_id": "chanA456", "post_text": "siftpipe-idor-marker-xyz"}')
         findings = [dict(self._FINDING)]
-        self.assertIsNone(idor.build_idor_probe_group(findings, None))
+        self.assertEqual(idor.build_idor_probe_group(findings, None), [])
 
     def test_group_payload_text_is_not_a_destructive_string(self):
         # Sanity check that this new candidate doesn't trip Group 2's filter.
         self._write_seed()
         findings = [dict(self._FINDING)]
-        group = idor.build_idor_probe_group(findings, None)
+        group = idor.build_idor_probe_group(findings, None)[0]
         self.assertNotIn("filtered", group)
+
+
+class TestBuildMattermostWebhookIdorProbeGroup(unittest.TestCase):
+    """
+    The second Mattermost spec (api4/webhook.go's getIncomingHook), proving
+    build_idor_probe_group()'s generalization to more than one real finding
+    per target - not just a second copy of the post.go test above.
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    _POST_FINDING = {
+        "file": "server/channels/api4/post.go",
+        "line": 364,
+        "vulnerability": "IDOR",
+        "cwe_id": "CWE-639",
+    }
+    _WEBHOOK_FINDING = {
+        "file": "server/channels/api4/webhook.go",
+        "line": 269,
+        "vulnerability": "Broken Access Control (IDOR)",
+        "cwe_id": "CWE-639",
+    }
+
+    def _write_seed(self, content):
+        path = idor_seed_path_for("mattermost")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def test_finding_matcher_requires_file_line_and_cwe(self):
+        self.assertIsNotNone(idor._find_spec_finding([dict(self._WEBHOOK_FINDING)], idor._MATTERMOST_WEBHOOK_SPEC))
+        wrong_line = dict(self._WEBHOOK_FINDING, line=270)
+        self.assertIsNone(idor._find_spec_finding([wrong_line], idor._MATTERMOST_WEBHOOK_SPEC))
+        wrong_cwe = dict(self._WEBHOOK_FINDING, cwe_id="CWE-22")
+        self.assertIsNone(idor._find_spec_finding([wrong_cwe], idor._MATTERMOST_WEBHOOK_SPEC))
+
+    def test_returns_no_groups_without_hook_id_or_webhook_marker(self):
+        # Only the post-probe keys are present - this spec's own keys
+        # (hook_id, webhook_marker) are missing, e.g. because seed.py's
+        # webhook step failed or hasn't run on this box yet.
+        self._write_seed('{"user_id": "u", "channel_id": "c", "post_text": "t"}')
+        groups = idor.build_idor_probe_group([dict(self._WEBHOOK_FINDING)], None)
+        self.assertEqual(groups, [])
+
+    def test_builds_a_candidate_when_its_finding_and_seed_are_both_present(self):
+        self._write_seed(
+            '{"user_id": "u", "channel_id": "c", "post_text": "t", '
+            '"hook_id": "hook789", "webhook_marker": "siftpipe-idor-probe-webhook-marker"}'
+        )
+        from blocks.finding_ids import static_finding_id
+
+        findings = [dict(self._WEBHOOK_FINDING)]
+        groups = idor.build_idor_probe_group(findings, None)
+
+        self.assertEqual(len(groups), 1)
+        group = groups[0]
+        self.assertEqual(group["mechanism"], "idor_probe")
+        self.assertEqual(group["idor_spec"], "mattermost_incoming_webhook")
+        self.assertEqual(group["static_finding_id"], static_finding_id(findings[0]))
+        self.assertIn("hook789", group["page_url"])
+        self.assertEqual(len(group["payloads"]), 1)
+
+    def test_both_mattermost_findings_present_yield_two_independent_candidates(self):
+        """The actual proof of generalization: two different real CWE-639
+        findings in the same static_findings list, each with its own seed
+        data, each becoming its own candidate - not one overwriting the
+        other, and not only the first one found."""
+        self._write_seed(
+            '{"user_id": "userA", "channel_id": "chanA", "post_text": "t", '
+            '"hook_id": "hook789", "webhook_marker": "siftpipe-idor-probe-webhook-marker"}'
+        )
+        findings = [dict(self._POST_FINDING), dict(self._WEBHOOK_FINDING)]
+
+        groups = idor.build_idor_probe_group(findings, None)
+
+        self.assertEqual(len(groups), 2)
+        specs = {g["idor_spec"] for g in groups}
+        self.assertEqual(specs, {"mattermost_post_unread", "mattermost_incoming_webhook"})
+        static_finding_ids = {g["static_finding_id"] for g in groups}
+        self.assertEqual(len(static_finding_ids), 2)  # each candidate traces back to its own finding
 
 
 class TestIdorSeedSurvivesFreshReset(unittest.TestCase):
@@ -480,6 +574,123 @@ class TestRunIdorProbe(unittest.TestCase):
         mock_get.assert_not_called()
 
 
+class TestRunMattermostWebhookIdorProbe(unittest.TestCase):
+    """
+    The second Mattermost spec's live runner. Doesn't re-prove every
+    spec-independent edge case TestRunIdorProbe above already covers (login
+    failure, timeout, same-origin rejection, ...) - that behavior is shared
+    code. This proves specifically that run_idor_probe() resolves the right
+    spec from item["idor_spec"] and judges exposure against *that* spec's own
+    endpoint/marker, not the default post.go one.
+    """
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+        self.seed_path = idor_seed_path_for("mattermost")
+        os.makedirs(os.path.dirname(self.seed_path), exist_ok=True)
+        with open(self.seed_path, "w", encoding="utf-8") as f:
+            f.write(
+                '{"user_id": "userA123", "channel_id": "chanA456", "post_text": "post-marker", '
+                '"hook_id": "hook789", "webhook_marker": "siftpipe-idor-probe-webhook-marker"}'
+            )
+        self.item = {
+            "idor_spec": "mattermost_incoming_webhook",
+            "page_url": "/api/v4/hooks/incoming/hook789",
+            "static_finding_id": "sf-webhook-abc",
+            "cwe_id": "CWE-639",
+            "owasp_category": "A01",
+            "payloads": ["GET ... as account B"],
+        }
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def _fake_login_ok(self, *a, **k):
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = b'{"id": "userB789"}'
+        resp.headers["Token"] = "token-b"
+        return resp
+
+    def test_content_match_is_confirmed(self):
+        def fake_get(url, headers=None, **k):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b'{"id": "hook789", "display_name": "siftpipe-idor-probe-webhook-marker"}'
+            return resp
+
+        with patch("requests.post", side_effect=self._fake_login_ok), patch("requests.get", fake_get):
+            result = idor.run_idor_probe(self.item)
+
+        self.assertEqual(result["deterministic_result"], "confirmed")
+        self.assertTrue(result["anomaly_detected"])
+        self.assertEqual(result["static_finding_id"], "sf-webhook-abc")
+        self.assertTrue(result["payload_id"].startswith("idor_wh_"))
+
+    def test_no_content_match_on_200_is_discarded(self):
+        def fake_get(url, headers=None, **k):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b'{"id": "some-other-hook", "display_name": "unrelated"}'
+            return resp
+
+        with patch("requests.post", side_effect=self._fake_login_ok), patch("requests.get", fake_get):
+            result = idor.run_idor_probe(self.item)
+
+        self.assertEqual(result["deterministic_result"], "discarded")
+        self.assertFalse(result["anomaly_detected"])
+
+    def test_403_is_discarded(self):
+        def fake_get(url, headers=None, **k):
+            resp = requests.Response()
+            resp.status_code = 403
+            resp._content = b"{}"
+            return resp
+
+        with patch("requests.post", side_effect=self._fake_login_ok), patch("requests.get", fake_get):
+            result = idor.run_idor_probe(self.item)
+
+        self.assertEqual(result["deterministic_result"], "discarded")
+        self.assertFalse(result["inconclusive"])
+
+    def test_missing_webhook_seed_keys_is_inconclusive_not_a_crash(self):
+        with open(self.seed_path, "w", encoding="utf-8") as f:
+            f.write('{"user_id": "userA123", "channel_id": "chanA456", "post_text": "post-marker"}')
+
+        with patch("requests.post") as mock_post, patch("requests.get") as mock_get:
+            result = idor.run_idor_probe(self.item)
+
+        self.assertTrue(result["inconclusive"])
+        self.assertIsNone(result["deterministic_result"])
+        mock_post.assert_not_called()
+        mock_get.assert_not_called()
+
+    def test_an_item_without_idor_spec_still_resolves_to_the_post_probe(self):
+        # Backward compatibility: any item built before this generalization
+        # (an already-saved validated_payloads.json, or any other caller
+        # that never set idor_spec) must keep testing the original post.go
+        # probe, never silently the new webhook one.
+        item = dict(self.item)
+        del item["idor_spec"]
+        item["page_url"] = "/api/v4/users/userA123/channels/chanA456/posts/unread"
+
+        def fake_get(url, headers=None, **k):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = b'{"message": "post-marker"}'
+            return resp
+
+        with patch("requests.post", side_effect=self._fake_login_ok), patch("requests.get", fake_get):
+            result = idor.run_idor_probe(item)
+
+        self.assertEqual(result["deterministic_result"], "confirmed")
+        self.assertTrue(result["payload_id"].startswith("idor_"))
+        self.assertFalse(result["payload_id"].startswith("idor_wh_"))
+
+
 class TestFindNaviqIdorProbeFinding(unittest.TestCase):
     def test_matches_by_file_suffix_and_line(self):
         findings = [
@@ -545,52 +756,55 @@ class TestBuildNaviqIdorProbeGroup(unittest.TestCase):
 
         return NAVIQ
 
-    def test_returns_none_without_a_matching_static_finding(self):
+    def test_returns_no_groups_without_a_matching_static_finding(self):
         self._write_seed()
-        self.assertIsNone(idor.build_idor_probe_group([], self._naviq_profile()))
+        self.assertEqual(idor.build_idor_probe_group([], self._naviq_profile()), [])
 
-    def test_returns_none_without_seed_data(self):
+    def test_returns_no_groups_without_seed_data(self):
         findings = [dict(self._FINDING)]
-        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+        self.assertEqual(idor.build_idor_probe_group(findings, self._naviq_profile()), [])
 
     def test_group_carries_the_static_finding_id_and_marks_its_mechanism(self):
         self._write_seed()
         findings = [dict(self._FINDING)]
-        group = idor.build_idor_probe_group(findings, self._naviq_profile())
+        groups = idor.build_idor_probe_group(findings, self._naviq_profile())
         from blocks.finding_ids import static_finding_id
 
+        self.assertEqual(len(groups), 1)
+        group = groups[0]
         self.assertEqual(group["mechanism"], "idor_probe")
+        self.assertEqual(group["idor_spec"], "naviq_evaluation")
         self.assertEqual(group["static_finding_id"], static_finding_id(findings[0]))
         self.assertEqual(group["field_id"], None)
         self.assertIn("/naviq/evaluation/7/question/", group["page_url"])
         self.assertEqual(len(group["payloads"]), 1)
 
-    def test_malformed_seed_json_returns_none_without_raising(self):
+    def test_malformed_seed_json_returns_no_groups_without_raising(self):
         self._write_seed(content='{"evaluation_id": 7, "marker_title": ')  # truncated JSON
         findings = [dict(self._FINDING)]
-        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+        self.assertEqual(idor.build_idor_probe_group(findings, self._naviq_profile()), [])
 
-    def test_seed_missing_marker_title_returns_none_without_raising(self):
+    def test_seed_missing_marker_title_returns_no_groups_without_raising(self):
         self._write_seed(content='{"evaluation_id": 7}')
         findings = [dict(self._FINDING)]
-        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+        self.assertEqual(idor.build_idor_probe_group(findings, self._naviq_profile()), [])
 
-    def test_seed_with_non_numeric_evaluation_id_returns_none(self):
+    def test_seed_with_non_numeric_evaluation_id_returns_no_groups(self):
         self._write_seed(content='{"evaluation_id": "not-a-number", "marker_title": "m"}')
         findings = [dict(self._FINDING)]
-        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+        self.assertEqual(idor.build_idor_probe_group(findings, self._naviq_profile()), [])
 
     def test_mattermost_seed_does_not_satisfy_the_naviq_builder(self):
         # A Mattermost-shaped seed file at the naviq path (wrong keys
         # entirely) must be treated as unusable, not partially accepted.
         self._write_seed(content='{"user_id": "u", "channel_id": "c", "post_text": "t"}')
         findings = [dict(self._FINDING)]
-        self.assertIsNone(idor.build_idor_probe_group(findings, self._naviq_profile()))
+        self.assertEqual(idor.build_idor_probe_group(findings, self._naviq_profile()), [])
 
     def test_group_payload_text_is_not_a_destructive_string(self):
         self._write_seed()
         findings = [dict(self._FINDING)]
-        group = idor.build_idor_probe_group(findings, self._naviq_profile())
+        group = idor.build_idor_probe_group(findings, self._naviq_profile())[0]
         self.assertNotIn("filtered", group)
 
     def test_default_target_profile_still_builds_mattermost_group(self):
@@ -602,8 +816,9 @@ class TestBuildNaviqIdorProbeGroup(unittest.TestCase):
         with open(mm_seed_path, "w", encoding="utf-8") as f:
             f.write('{"user_id": "userA123", "channel_id": "chanA456", "post_text": "siftpipe-idor-marker-xyz"}')
         findings = [{"file": "server/channels/api4/post.go", "line": 364, "vulnerability": "IDOR", "cwe_id": "CWE-639"}]
-        group = idor.build_idor_probe_group(findings, None)
-        self.assertIn("userA123", group["page_url"])
+        groups = idor.build_idor_probe_group(findings, None)
+        self.assertEqual(len(groups), 1)
+        self.assertIn("userA123", groups[0]["page_url"])
 
 
 def idor_seed_path_for(target_name):

@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from urllib.parse import urlsplit
 
 from anthropic import Anthropic
 
@@ -8,7 +9,7 @@ from blocks.idor_probe import build_idor_probe_group
 from blocks.llm import call_llm_json
 from blocks.payload_filter import filter_group
 from blocks.targets import MATTERMOST, result_path
-from blocks.taxonomy import infer_taxonomy
+from blocks.taxonomy import cwe_info, infer_taxonomy, owasp_name
 
 RESULTS_DIR = "results"
 
@@ -49,15 +50,21 @@ def _is_priority_target(target, priority_paths):
 # i18n language-switcher form on literally every page let hidden fields
 # dominate the target budget (15/20 in the run that caught it), crowding
 # out genuinely interesting ones like the contact form's email/message.
-# "file": confirmed live repeatedly ("Input of type "file" cannot be
-# filled"), and worse than just a wasted attempt - real gap found live
-# 2026-09-06 against NaViQ's navitools tools: B7 only fills the *one* field
-# it's targeting, so attacking a text field on the same form as an unfilled
-# *required* file input still submits with that file field empty, and
-# Django's validation-error re-render echoes every submitted value back
-# (including a same-field payload like "../../etc/passwd" in a plain
-# textarea) - a real false-positive source in its own right, tracked
-# separately in dynamic_injector.py's Path_Traversal markers.
+# "file" used to be in this set too ("Input of type "file" cannot be
+# filled" - Playwright needs set_input_files(), not fill()). That blocked
+# both the file field being a *sibling* of the real target (worse than just
+# a wasted attempt - real gap found live 2026-09-06 against NaViQ's
+# navitools tools: B7 only fills the *one* field it's targeting, so
+# attacking a text field on the same form as an unfilled *required* file
+# input still submits with that file field empty, and Django's
+# validation-error re-render echoes every submitted value back, a real
+# false-positive source in its own right) and the file field ever being a
+# target itself. The sibling case is fixed on B7's side
+# (dynamic_injector.py's _fill_sibling_fields() now calls set_input_files()
+# with a harmless dummy file). The target case is fixed by removing "file"
+# from here: see build_prompt()'s field_type == "file" branch for how B5
+# generates filename-shaped payloads for it, and dynamic_injector.py's own
+# field_type-aware branch in _execute_one() for how B7 actually sends one.
 # "radio"/"checkbox": single-choice/toggle controls, not free text - same
 # "not an <input>/<textarea>" Playwright error as a <select>. Worse, a
 # radio *group* (one shared field name, several id'd options) produced one
@@ -65,7 +72,7 @@ def _is_priority_target(target, priority_paths):
 # turned 1 real field into 5 identical, all-unfillable targets, filling
 # B5's MAX_TARGETS=20 budget and leaving 4 of 9 navitools tools with zero
 # payloads generated at all that run.
-_UNFILLABLE_FIELD_TYPES = {"hidden", "file", "radio", "checkbox"}
+_UNFILLABLE_FIELD_TYPES = {"hidden", "radio", "checkbox"}
 
 
 def build_dynamic_targets(attack_surface, target_profile=None):
@@ -182,20 +189,91 @@ def _keyword_document_frequency(static_findings):
     return freq
 
 
-def find_related_static_findings(dynamic_target, static_findings):
+# A field id seen on at least this many distinct pages is treated as part of
+# the site's layout rather than something specific to any one page. 3, not 2:
+# two pages sharing a field id can easily be a real per-page pair (a create
+# form and its edit form), but a third repeat is the pattern of a shared
+# template element.
+_RECURRING_FIELD_MIN_PAGES = 3
+
+
+def _recurring_field_ids(dynamic_targets):
+    """Field ids that appear on at least _RECURRING_FIELD_MIN_PAGES distinct
+    pages. The dynamic-side counterpart to _keyword_document_frequency(): that
+    one only sees how common a keyword is among the *static findings*, so it
+    can't notice a field that is common among the *crawled pages*. Real bug
+    found live (second layer of the CWE-639 mislabeling): Mattermost's compose
+    box has field id "post_textbox" on every channel page; "post" is rare in
+    the static corpus (only post.go has it), so every channel's message box
+    was tagged with post.go's CWE-639 finding. Counting distinct pages (not
+    targets) on purpose: the same field caught twice on one page - by the
+    forms scan and the generic input scan - is still one page."""
+    pages_by_field = {}
+    for target in dynamic_targets:
+        field_id = target.get("field_id")
+        if field_id:
+            pages_by_field.setdefault(field_id, set()).add(target.get("page_url"))
+    return {fid for fid, pages in pages_by_field.items() if len(pages) >= _RECURRING_FIELD_MIN_PAGES}
+
+
+def _url_keyword_text(value):
+    """The part of a URL worth taking keywords from: its path and query. The
+    scheme, host and port are the same for every page of a target, so they
+    say nothing about any one page - real bug found live on NaViQ: "http" from
+    every page URL matched the open-redirect finding's "HTTP_REFERER", tagging
+    every field on every page (account settings included) as CWE-601.
+    Relative URLs and non-URL values (e.g. "unknown") come back unchanged."""
+    parts = urlsplit(str(value))
+    if not parts.scheme or not parts.netloc:
+        return str(value)
+    return parts.path + (f"?{parts.query}" if parts.query else "")
+
+
+def _target_keywords(dynamic_target, include_own_field=True):
+    """Every keyword a dynamic target offers for matching. Shared by the matcher
+    and _generic_target_keywords() so both see exactly the same words.
+    include_own_field=False leaves out the field's own id/name - used for
+    layout fields, see _recurring_field_ids()."""
+    values = [dynamic_target.get("field_type")]
+    if include_own_field:
+        values += [dynamic_target.get("field_id"), dynamic_target.get("field_name")]
+    values += [_url_keyword_text(v) for v in (dynamic_target.get("page_url"), dynamic_target.get("action")) if v]
+
+    keywords = set()
+    for value in values:
+        if value:
+            keywords.update(normalize_text(value).split())
+    return keywords
+
+
+def _generic_target_keywords(dynamic_targets):
+    """Keywords found in more than max(2, half) of the crawled targets - the
+    page-side mirror of the static-side filter in find_related_static_findings()
+    (same "more than half, floor of 2" rule). A word on most crawled pages
+    describes the site, not a page. Real bug found live on NaViQ: "navitools"
+    is in most URLs (every tool page lives under /navitools/), and in exactly
+    as many static findings as the static-side cutoff allows, so every tool
+    page was tagged with navitools/views.py's CWE-639 finding."""
+    counts = {}
+    for target in dynamic_targets:
+        for kw in _target_keywords(target):
+            counts[kw] = counts.get(kw, 0) + 1
+    threshold = max(2, len(dynamic_targets) // 2)
+    return {kw for kw, n in counts.items() if n > threshold}
+
+
+def find_related_static_findings(
+    dynamic_target, static_findings, recurring_field_ids=frozenset(), generic_target_keywords=frozenset()
+):
     if not static_findings:
         return []
 
-    keywords = set()
-    for value in [
-        dynamic_target.get("field_id"),
-        dynamic_target.get("field_name"),
-        dynamic_target.get("field_type"),
-        dynamic_target.get("page_url"),
-        dynamic_target.get("action"),
-    ]:
-        if value:
-            keywords.update(normalize_text(value).split())
+    # A layout field (see _recurring_field_ids()) contributes no keywords of
+    # its own - only its page_url/action/type, which still say something about
+    # where this particular instance lives. Keywords common across the crawled
+    # pages (see _generic_target_keywords()) are dropped for the same reason.
+    is_recurring = dynamic_target.get("field_id") in recurring_field_ids
+    keywords = _target_keywords(dynamic_target, include_own_field=not is_recurring) - set(generic_target_keywords)
 
     # Drop keywords too common across the corpus to carry any discriminating
     # signal, before matching - see _keyword_document_frequency(). Still an
@@ -214,11 +292,15 @@ def find_related_static_findings(dynamic_target, static_findings):
     if not specific_keywords:
         return []
 
+    # Whole-word match against the same tokens _keyword_document_frequency()
+    # counted - a plain substring test let "post" match "postgres", and also
+    # made the frequency filter inconsistent with matching (it counted words,
+    # matching tested substrings).
     matches = []
     for finding in static_findings:
-        file_text = normalize_text(finding.get("file", ""))
-        vuln_text = normalize_text(finding.get("vulnerability", ""))
-        if any(kw in file_text or kw in vuln_text for kw in specific_keywords):
+        finding_words = set(normalize_text(finding.get("file", "")).split())
+        finding_words.update(normalize_text(finding.get("vulnerability", "")).split())
+        if specific_keywords & finding_words:
             matches.append(finding)
 
     # Route relevance ranking through B9's taxonomy engine (blocks/taxonomy.py)
@@ -235,10 +317,68 @@ def find_related_static_findings(dynamic_target, static_findings):
     return matches
 
 
+# Used only when no related finding resolves to any real weakness signal at
+# all (no related findings, or infer_taxonomy() can't place the top match) -
+# the original fixed checklist, kept as a safe baseline rather than narrowing
+# on a guess.
+_GENERIC_ATTACK_RULE = "- Cover: XSS, SQLi, command injection, path traversal, auth bypass."
+
+# Used whenever a weakness was identified, in any of the three ways below -
+# asks the model to reason from the real weakness definition (taxonomy.py's
+# CWE_CATALOG description, or failing that the OWASP category name, or
+# failing that just the bare CWE id) instead of a canned "Focus on X" line
+# this file would have to hand-maintain per CWE. See build_prompt()'s context
+# lines for what precedes this rule in the prompt.
+_REASONING_ATTACK_RULE = (
+    "- Base the 5 payloads on the weakness named above: decide for yourself which attack "
+    "technique(s) actually test that specific weakness on this field, rather than following "
+    "a fixed checklist. Only fall back to generic XSS/SQLi/path-traversal/command-injection/"
+    "auth-bypass attempts if none of them genuinely fit."
+)
+
+# Appended (not substituted) whenever the field itself is a file upload -
+# whichever of _GENERIC_ATTACK_RULE/_REASONING_ATTACK_RULE applies still
+# decides *what weakness* to test for, but the output must still be shaped
+# like a filename, or Playwright's set_input_files() (dynamic_injector.py's
+# _execute_one()) has nothing sensible to upload. Without this, the generic
+# rule alone would ask for things like a raw "<script>..." string, which
+# makes no sense as a filename, or the reasoning rule alone could still
+# forget the result has to be filename-shaped even once it reasons toward
+# the right weakness.
+_FILE_UPLOAD_ATTACK_RULE = (
+    "- This field is a FILE UPLOAD: every payload must be a plausible filename, not raw "
+    "script/SQL/shell text - e.g. path traversal (../../etc/passwd), null-byte-style tricks "
+    "(shell.php%00.png), double extensions (shell.php.png), or an extension that mismatches "
+    "the declared file type. The uploaded bytes stay a harmless placeholder; only the "
+    "filename is the attack.\n"
+    "  EXCEPTION: if the weakness is specifically about the server/renderer trusting a "
+    "file's declared type without validating its actual content (e.g. stored XSS via an "
+    "uploaded image, missing content-type sniffing/sanitization - not a filename or path "
+    "issue), you may instead output exactly one of these two literal tokens, unchanged, as "
+    'the entire payload: "SIFTPIPE_CONTENT_SVG_XSS" or "SIFTPIPE_CONTENT_GIF_JS_POLYGLOT". '
+    "Each names a pre-built, hand-reviewed real attack file (an SVG and a GIF/JS polyglot, "
+    "respectively, each with a harmless embedded script) that the pipeline sends verbatim - "
+    "never invent a different token, and never use one of these two tokens for an ordinary "
+    "filename-shaped attack."
+)
+
+
 def build_prompt(dynamic_target, related_findings, static_findings):
     """
     Constrained prompt: asks for exactly 5 payloads in a compact JSON structure.
     Keeping the output small prevents truncation.
+
+    When a related static finding resolves to a known weakness (see
+    infer_taxonomy()), the prompt includes that weakness's own definition and
+    asks the model to reason out which attack technique(s) actually test it,
+    instead of handing every field the same fixed five-type checklist
+    regardless of what's suspected there. This is what lets a field matched
+    to one of the still-untested Mattermost CWE-639 IDOR findings get
+    payloads aimed at identifier/ownership substitution instead of four
+    mostly-irrelevant attack types eating into the 5-payload budget - without
+    hardcoding a guidance sentence per CWE here, since the model reasons from
+    the real MITRE description (or the OWASP category name, or just the CWE
+    id, in that order of preference) instead.
     """
     context_lines = [
         f"Target input: {dynamic_target['target']}",
@@ -248,20 +388,49 @@ def build_prompt(dynamic_target, related_findings, static_findings):
         "",
     ]
 
+    weakness_known = False
     if related_findings:
         context_lines.append("Related static findings:")
         for f in related_findings[:2]:  # limit to 2 to keep prompt short
             context_lines.append(f"  - {f.get('vulnerability')} ({f.get('confidence')})")
+
         target_taxonomy = infer_taxonomy(related_findings[0])
-        if target_taxonomy["cwe_id"]:
-            context_lines.append(
-                f"Likely relevant: {target_taxonomy['cwe_id']} "
-                f"(OWASP {target_taxonomy['owasp_category']}) — weight the 5 payloads toward this class."
-            )
+        cwe_id, owasp_category = target_taxonomy["cwe_id"], target_taxonomy["owasp_category"]
+        info = cwe_info(cwe_id) if cwe_id else None
+        category_name = owasp_name(owasp_category) if owasp_category else None
+
+        if info:
+            label = f"{cwe_id} - {info['name']}"
+            if category_name:
+                label += f" (OWASP {owasp_category} - {category_name})"
+            context_lines.append(f"Likely weakness: {label}.")
+            context_lines.append(f"Weakness definition: {info['description']}")
+            weakness_known = True
+        elif category_name:
+            # cwe_id either wasn't resolved or isn't in CWE_CATALOG, but the
+            # finding's own owasp_category still is - a coarser, still real
+            # signal to reason from.
+            context_lines.append(f"Likely weakness category: OWASP {owasp_category} - {category_name}.")
+            weakness_known = True
+        elif cwe_id:
+            # A cwe_id infer_taxonomy() resolved but outside this file's
+            # curated catalog (CWE_CATALOG is a subset, not the full MITRE
+            # list) - still real signal, so pass the id through and let the
+            # model reason from its own knowledge of it instead of discarding it.
+            context_lines.append(f"Likely weakness: {cwe_id} (not in this pipeline's curated catalog).")
+            weakness_known = True
     elif static_findings:
         context_lines.append("General static context:")
         for f in static_findings[:2]:
             context_lines.append(f"  - {f.get('vulnerability')} ({f.get('confidence')})")
+
+    rules = [
+        "- Exactly 5 short attack strings in the payloads array.",
+        _REASONING_ATTACK_RULE if weakness_known else _GENERIC_ATTACK_RULE,
+    ]
+    if dynamic_target.get("field_type") == "file":
+        rules.append(_FILE_UPLOAD_ATTACK_RULE)
+    rules.extend(["- Strings only — no nested objects.", "- No explanation outside the JSON."])
 
     context_lines.extend(
         [
@@ -274,10 +443,7 @@ def build_prompt(dynamic_target, related_findings, static_findings):
             "}",
             "",
             "Rules:",
-            "- Exactly 5 short attack strings in the payloads array.",
-            "- Cover: XSS, SQLi, command injection, path traversal, auth bypass.",
-            "- Strings only — no nested objects.",
-            "- No explanation outside the JSON.",
+            *rules,
         ]
     )
 
@@ -392,9 +558,16 @@ def generate_payloads(client=None, target_profile=None):
     if not dynamic_targets:
         raise ValueError("No dynamic inputs detected to generate payloads.")
 
+    # Computed over every crawled target, not just the 20 that get payloads:
+    # recurrence is a property of the site, and the full list sees more of it.
+    recurring_field_ids = _recurring_field_ids(dynamic_targets)
+    generic_target_keywords = _generic_target_keywords(dynamic_targets)
+
     payload_outputs = []
     for dynamic_target in dynamic_targets[:20]:
-        related_findings = find_related_static_findings(dynamic_target, static_findings)
+        related_findings = find_related_static_findings(
+            dynamic_target, static_findings, recurring_field_ids, generic_target_keywords
+        )
         prompt = build_prompt(dynamic_target, related_findings, static_findings)
         llm_result = ask_llm(prompt, client)
 
@@ -437,9 +610,11 @@ def generate_payloads(client=None, target_profile=None):
                 )
             )
 
-    idor_group = build_idor_probe_group(static_findings, target_profile)
-    if idor_group is not None:
-        payload_outputs.append(idor_group)
+    # build_idor_probe_group() returns a list, not a single dict-or-None: a
+    # target can have more than one live-testable IDOR spec now (Mattermost
+    # has two), so more than one real finding can each contribute its own
+    # candidate in the same run.
+    payload_outputs.extend(build_idor_probe_group(static_findings, target_profile))
 
     output = {
         "status": "complete",

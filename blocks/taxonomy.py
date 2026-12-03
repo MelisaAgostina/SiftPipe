@@ -68,6 +68,18 @@ CWE_CATALOG = {
         "owasp": "A01",
         "description": "The product does not perform an authorization check when an actor attempts to access a resource or perform an action.",
     },
+    "CWE-639": {
+        "name": "Authorization Bypass Through User-Controlled Key (IDOR)",
+        "owasp": "A01",
+        # Real gap this filled: B3's own static scanner assigns cwe_id="CWE-639"
+        # directly to nearly every Mattermost/NaViQ IDOR finding (the single
+        # most common finding type this pipeline produces), but this entry was
+        # missing - infer_taxonomy() still resolved cwe_id (the finding carries
+        # it explicitly) but owasp_category silently stayed None, since it falls
+        # back to cwe_info()'s lookup when the finding has no owasp_category of
+        # its own.
+        "description": "The system's authorization functionality does not prevent one user from gaining access to another user's data or record by modifying the key value that identifies the data.",
+    },
     "CWE-918": {
         "name": "Server-Side Request Forgery (SSRF)",
         "owasp": "A01",  # folded into Broken Access Control in 2025

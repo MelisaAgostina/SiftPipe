@@ -277,6 +277,10 @@ CWE_ES = {
         "name": "Falta de Autorización",
         "description": "El producto no realiza una verificación de autorización cuando un actor intenta acceder a un recurso o realizar una acción.",
     },
+    "CWE-639": {
+        "name": "Elusión de Autorización Mediante una Clave Controlada por el Usuario (IDOR)",
+        "description": "La funcionalidad de autorización del sistema no impide que un usuario acceda a los datos o registros de otro usuario modificando el valor de la clave que identifica esos datos.",
+    },
     "CWE-918": {
         "name": "Server-Side Request Forgery (SSRF)",
         "description": "El servidor web recibe una URL u otra solicitud similar desde un componente previo y recupera el contenido de esa URL, pero no garantiza suficientemente que la solicitud se envíe al destino esperado.",
@@ -367,6 +371,7 @@ REMEDIATIONS = {
         "CWE-22": "Validate that resolved paths stay inside the intended directory before use (e.g. compare against the canonical path of the allowed root) rather than trusting user-supplied path segments directly.",
         "CWE-284": "Add an explicit authorization check that verifies the acting user is permitted to access or modify the specific resource, not just that they're authenticated.",
         "CWE-862": "Add an authorization check before performing the sensitive action or returning the resource — authentication alone doesn't imply the caller is allowed to do this.",
+        "CWE-639": "Add an ownership check on every lookup that accepts a client-supplied identifier (record id, key, filename) — verify the requesting user actually owns or is permitted to access that specific resource, not just that the id resolves to something that exists.",
         "CWE-918": "Validate and allowlist destination hosts/IPs for server-initiated requests before fetching them, and block requests to internal/link-local address ranges.",
         "CWE-798": "Move the credential out of source code into a secrets manager or environment variable injected at runtime, and rotate it since it's already exposed in version history.",
         "CWE-259": "Move the password out of source code into a secrets manager or environment variable injected at runtime, and rotate it since it's already exposed in version history.",
@@ -388,6 +393,7 @@ REMEDIATIONS = {
         "CWE-22": "Valide que las rutas resueltas permanezcan dentro del directorio previsto antes de usarlas (p. ej. comparando contra la ruta canónica del directorio permitido) en vez de confiar directamente en segmentos de ruta provistos por el usuario.",
         "CWE-284": "Agregue una verificación de autorización explícita que confirme que el usuario tiene permiso para acceder o modificar el recurso específico, no solo que está autenticado.",
         "CWE-862": "Agregue una verificación de autorización antes de realizar la acción sensible o devolver el recurso — estar autenticado no implica que el usuario tenga permiso para hacerlo.",
+        "CWE-639": "Agregue una verificación de propiedad en toda búsqueda que acepte un identificador provisto por el cliente (id de registro, clave, nombre de archivo) — confirme que el usuario que solicita realmente es dueño o tiene permiso para acceder a ese recurso específico, no solo que el id corresponde a algo que existe.",
         "CWE-918": "Valide y use lista blanca de hosts/IPs de destino para solicitudes iniciadas por el servidor antes de obtenerlas, y bloquee solicitudes a rangos de direcciones internas/link-local.",
         "CWE-798": "Saque la credencial del código fuente hacia un gestor de secretos o una variable de entorno inyectada en tiempo de ejecución, y rótela ya que quedó expuesta en el historial de versiones.",
         "CWE-259": "Saque la contraseña del código fuente hacia un gestor de secretos o una variable de entorno inyectada en tiempo de ejecución, y rótela ya que quedó expuesta en el historial de versiones.",
