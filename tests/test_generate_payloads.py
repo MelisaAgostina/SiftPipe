@@ -336,6 +336,63 @@ class TestFindRelatedStaticFindings(unittest.TestCase):
         self.assertEqual(len(matches), 2)
         self.assertEqual(matches[0].get("cwe_id"), "CWE-287")
 
+    def test_a_structurally_common_path_segment_does_not_drive_a_match(self):
+        """
+        Real bug found live reviewing B6 candidates against a Mattermost run:
+        nearly every static finding lives under server/channels/... (that's
+        just where Mattermost's code is), and nearly every page URL is
+        .../channels/<name> - so the single shared word "channels" alone made
+        almost every dynamic target "match" the one real CWE-639 finding at
+        post.go, regardless of what the field actually was (a chat textbox
+        here, but the same applied to chart contexts, account settings
+        fields, ...), copying its CWE tag onto completely unrelated
+        candidates. A keyword this common across the corpus (appearing in
+        more than half of all findings) must not be treated as specific
+        enough to drive a match on its own - see
+        _keyword_document_frequency().
+        """
+        dynamic_target = {
+            "field_id": "chat_textbox",
+            "field_name": None,
+            "field_type": None,
+            "page_url": "http://localhost:8065/town-square/channels/general",
+            "action": None,
+        }
+        static_findings = [
+            {"file": "server/channels/api4/post.go", "vulnerability": "IDOR", "cwe_id": "CWE-639"},
+            {"file": "server/channels/app/user.go", "vulnerability": "Unrelated A"},
+            {"file": "server/channels/app/team.go", "vulnerability": "Unrelated B"},
+            {"file": "server/channels/store/sqlstore/x.go", "vulnerability": "Unrelated C"},
+        ]
+
+        matches = gp.find_related_static_findings(dynamic_target, static_findings)
+
+        self.assertEqual(matches, [])
+
+    def test_a_genuinely_specific_keyword_still_matches_in_a_large_corpus(self):
+        """Companion to the test above: the document-frequency filter must only
+        suppress keywords common across most of the corpus, not matching in
+        general - a keyword naming the one finding it actually relates to
+        should still work even when the corpus is large."""
+        dynamic_target = {
+            "field_id": "post_textbox",
+            "field_name": None,
+            "field_type": None,
+            "page_url": "http://localhost:8065/town-square/channels/general",
+            "action": None,
+        }
+        static_findings = [
+            {"file": "server/channels/api4/post.go", "vulnerability": "IDOR", "cwe_id": "CWE-639"},
+            {"file": "server/channels/app/user.go", "vulnerability": "Unrelated A"},
+            {"file": "server/channels/app/team.go", "vulnerability": "Unrelated B"},
+            {"file": "server/channels/store/sqlstore/x.go", "vulnerability": "Unrelated C"},
+        ]
+
+        matches = gp.find_related_static_findings(dynamic_target, static_findings)
+
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["vulnerability"], "IDOR")
+
 
 class TestTryExtractPartialJson(unittest.TestCase):
     def test_recovers_payloads_array_from_truncated_json(self):
