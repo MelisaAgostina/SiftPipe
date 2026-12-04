@@ -234,6 +234,15 @@ class FakeBrowser:
     def new_context(self, **kwargs):
         return self
 
+    def route(self, pattern, handler):
+        # No-op: FakePage's own goto_final_urls already models "this
+        # attempt ended up cross-origin" directly (see
+        # test_cross_origin_navigation_is_flagged_for_a_restricted_target),
+        # so this fake doesn't need to actually enforce routing - it only
+        # has to not crash when _restrict_context_to_target_origin() calls
+        # context.route() on an opted-in target.
+        pass
+
     def new_page(self):
         return self._page
 
@@ -310,14 +319,14 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         os.chdir(self._cwd)
         self._tmp.cleanup()
 
-    def _run(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None):
+    def _run(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None, target_profile=None):
         page = FakePage(responses, goto_statuses, goto_final_urls, goto_errors)
 
         def fake_sync_playwright():
             return FakeSyncPlaywright(page)
 
         with patch.object(di, "sync_playwright", fake_sync_playwright):
-            return di.run_payloads(self.validated_path, {})
+            return di.run_payloads(self.validated_path, {}, target_profile=target_profile)
 
     def test_findings_carry_the_static_finding_id_of_their_payload_set(self):
         with open(self.validated_path, "w", encoding="utf-8") as f:
@@ -793,6 +802,38 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         self.assertEqual(probe["owasp_category"], "A01")
         self.assertEqual(result["anomalies_found"], 1)
 
+    def test_cross_origin_navigation_is_flagged_for_a_restricted_target(self):
+        """
+        End-to-end regression for the security-review follow-up
+        (2026-12-03): when the target opted into
+        restrict_browser_to_own_origin (Juice Shop), a payload attempt whose
+        page ended up on a different origin - the one case the preventive
+        layers (context.route(), --host-resolver-rules) can't always catch
+        - is flagged as "Cross_Origin_Navigation", not silently treated as
+        an ordinary clean attempt. False/absent for every target that
+        doesn't opt in (every other test in this class, all using the
+        default MATTERMOST profile).
+        """
+        restricted_target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://localhost:8065",
+            restrict_browser_to_own_origin=True,
+        )
+        responses = [None, None, None]  # no reply needed for this to matter
+
+        result = self._run(
+            responses,
+            goto_final_urls={"http://localhost:8065/town-square": "http://evil-cross-origin.example/"},
+            target_profile=restricted_target,
+        )
+
+        payload_findings = [f for f in result["findings"] if not f["payload_id"].endswith("_anon")]
+        self.assertTrue(payload_findings)
+        for finding in payload_findings:
+            self.assertIn("Cross_Origin_Navigation", finding["detections"])
+        self.assertEqual(result["anomalies_found"], len(payload_findings))
+
     def test_shell_metachar_payload_with_command_output_is_detected(self):
         """
         Command_Injection requires BOTH sides: a shell metacharacter in the
@@ -999,6 +1040,65 @@ class _FakeContext:
     def route(self, pattern, handler):
         self.routed_pattern = pattern
         self.handler = handler
+
+
+class _FakePageWithUrl:
+    """Minimal double for _navigated_cross_origin()'s own unit tests - just
+    needs a mutable .url attribute."""
+
+    def __init__(self, url):
+        self.url = url
+
+
+class TestNavigatedCrossOrigin(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_navigated_cross_origin() - a detection net
+    for the one case _restrict_context_to_target_origin() (context.route())
+    and _chromium_launch_args() (--host-resolver-rules) can't prevent
+    outright: a same-origin-initiated redirect straight to an IP literal
+    never goes through DNS resolution, so host-resolver-rules doesn't
+    govern it, and Playwright doesn't re-invoke the route handler for a
+    redirected main-frame navigation the way it does ordinary subresource
+    requests - see _chromium_launch_args()'s own docstring for the full
+    reasoning (security-review follow-up, 2026-12-03). This doesn't block
+    anything; it just means a navigation that still got through despite
+    both preventive layers is flagged as an anomaly instead of ordinary
+    "visited/attacked the target" output.
+    """
+
+    def test_false_when_the_target_does_not_opt_in(self):
+        page = _FakePageWithUrl("http://sidecar:8080/health")
+        self.assertFalse(di._navigated_cross_origin(page, di.MATTERMOST))
+
+    def test_false_for_a_same_origin_url(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        page = _FakePageWithUrl("http://juiceshop:3000/#/search")
+        self.assertFalse(di._navigated_cross_origin(page, target))
+
+    def test_true_for_a_cross_origin_url(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        page = _FakePageWithUrl("http://sidecar:8080/health")
+        self.assertTrue(di._navigated_cross_origin(page, target))
+
+    def test_true_for_an_ip_literal_the_other_layers_cannot_catch(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        page = _FakePageWithUrl("http://169.254.169.254/latest/meta-data/")
+        self.assertTrue(di._navigated_cross_origin(page, target))
 
 
 class TestChromiumLaunchArgsForTargetOrigin(unittest.TestCase):

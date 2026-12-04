@@ -12,6 +12,7 @@ from blocks.crawler import DEFAULT_MAX_PAGES, GENERIC_DENYLIST, select_action_li
 from blocks.dynamic_injector import (
     _chromium_launch_args,
     _dismiss_pre_login_dialogs,
+    _navigated_cross_origin,
     _restrict_context_to_target_origin,
     _wait_for_login_redirect,
 )
@@ -479,6 +480,16 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                         server_error = _server_error_message(response.status if response else None)
                         if server_error:
                             raise Exception(server_error)
+                        # Detection net, not prevention - see _navigated_cross_origin()'s
+                        # own docstring (security-review follow-up, 2026-12-03): a
+                        # navigation that still reached another origin despite both
+                        # preventive layers (context.route(), --host-resolver-rules)
+                        # is recorded as a crawl error, never as an ordinary visited
+                        # page - its forms/links must never be collected or followed.
+                        # Checked before _still_authenticated() below: a cross-origin
+                        # page's own URL is meaningless input to that check.
+                        if _navigated_cross_origin(page, target):
+                            raise Exception(f"Navigated cross-origin to {page.url} - treated as blocked, not visited")
                         # domcontentloaded fires once the initial HTML/JS has loaded,
                         # not once a React SPA has actually rendered its content -
                         # wait_for_mattermost_webapp (blocks/environment.py) already

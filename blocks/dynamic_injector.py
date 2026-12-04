@@ -263,6 +263,28 @@ def _chromium_launch_args(target):
     return [f"--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE {hostname}"]
 
 
+def _navigated_cross_origin(page, target):
+    """
+    True if page.url has left target.base_url's origin, for a target that
+    opted into restrict_browser_to_own_origin (Juice Shop only) - a
+    detection net for the one case the two preventive layers
+    (_restrict_context_to_target_origin's context.route(),
+    _chromium_launch_args's --host-resolver-rules) can't close: a same-
+    origin-initiated redirect straight to an IP literal never goes through
+    DNS resolution at all, so host-resolver-rules doesn't govern it, and
+    Playwright doesn't re-invoke the route handler for a redirected main-
+    frame navigation the way it does ordinary subresource requests (see
+    _chromium_launch_args()'s own docstring - security-review follow-up,
+    2026-12-03). This never blocks anything by itself; callers use it to
+    flag a navigation that still got through as an anomaly instead of
+    ordinary "visited/attacked the target" output. False (never checked)
+    for every target that doesn't opt in.
+    """
+    if not target.restrict_browser_to_own_origin:
+        return False
+    return not is_same_origin(page.url, target.base_url)
+
+
 def _restrict_context_to_target_origin(context, target):
     """
     When target.restrict_browser_to_own_origin is set (Juice Shop only -
@@ -802,6 +824,10 @@ def _execute_one(
         "reply_via_redirect": False,
         "reply_chain": [],
         "reply_sha256": None,
+        # Detection net, not prevention - see _navigated_cross_origin()'s own
+        # docstring (security-review follow-up, 2026-12-03). Only ever True
+        # for a target that opted into restrict_browser_to_own_origin.
+        "navigated_cross_origin": False,
     }
 
     context = browser.new_context(storage_state=storage_state, record_video_dir=f"{base}/videos/")
@@ -851,6 +877,10 @@ def _execute_one(
             # Surfaced explicitly instead of silently leaving status_code/response_body
             # empty, which looked identical to "submitted cleanly, nothing to report".
             result["error"] = "No matching same-origin POST response carrying this payload observed within 8s"
+
+        if _navigated_cross_origin(page, target_profile):
+            result["navigated_cross_origin"] = True
+            result["error"] = (result["error"] or "") + f" | Navigated cross-origin to {page.url}"
 
         page.wait_for_timeout(500)  # let the UI settle before the screenshot
         os.makedirs(f"{base}/dynamic", exist_ok=True)
@@ -926,6 +956,10 @@ def _check_action_link(browser, link_url, pid, target_profile, run_id):
         "final_url": None,
         "screenshot_path": f"{base}/dynamic/screenshot_{pid}.png",
         "error": None,
+        # Detection net, not prevention - see _navigated_cross_origin()'s own
+        # docstring (security-review follow-up, 2026-12-03). Only ever True
+        # for a target that opted into restrict_browser_to_own_origin.
+        "navigated_cross_origin": False,
     }
     context = browser.new_context()
     _restrict_context_to_target_origin(context, target_profile)
@@ -934,6 +968,7 @@ def _check_action_link(browser, link_url, pid, target_profile, run_id):
         response = page.goto(link_url, wait_until="domcontentloaded", timeout=15000)
         result["status_code"] = response.status if response else None
         result["final_url"] = page.url
+        result["navigated_cross_origin"] = _navigated_cross_origin(page, target_profile)
         os.makedirs(f"{base}/dynamic", exist_ok=True)
         page.screenshot(path=result["screenshot_path"])
     except Exception as e:
@@ -1137,7 +1172,17 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                     browser, None, page_url, selector, anon_probe_value, anon_pid, target_profile, run_id, field_type
                 )
                 anon_status = anon_r.get("status_code")
-                if anon_status is not None and 200 <= anon_status < 300 and anon_r.get("reply_verified"):
+                # navigated_cross_origin excluded here too (defense in depth,
+                # see _navigated_cross_origin()'s docstring) - reply_verified
+                # alone already requires a same-origin reply
+                # (_is_submission_response()), but the page itself could still
+                # have moved cross-origin after that reply was captured.
+                if (
+                    anon_status is not None
+                    and 200 <= anon_status < 300
+                    and anon_r.get("reply_verified")
+                    and not anon_r.get("navigated_cross_origin")
+                ):
                     anomalies += 1
                     vuln_taxonomy = infer_taxonomy({"vulnerability": "Broken_Access_Control"})
                     anon_finding = {
@@ -1181,6 +1226,14 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                     content_type = raw_r.get("content_type", "")
                     bl = body.lower()
                     body_markers = _scan_response_body_markers(bl)
+
+                    # Detection net, not prevention - see _navigated_cross_origin()'s
+                    # own docstring (security-review follow-up, 2026-12-03). Only
+                    # ever set for a target that opted into
+                    # restrict_browser_to_own_origin; checked first so it's never
+                    # masked by an unrelated detection also firing on the same attempt.
+                    if raw_r.get("navigated_cross_origin"):
+                        detections.append("Cross_Origin_Navigation")
 
                     if status == 500 or "sqli" in body_markers:
                         detections.append("SQLi")
