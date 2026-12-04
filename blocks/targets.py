@@ -368,9 +368,11 @@ JUICESHOP = TargetProfile(
     # "partial" (seen live 2026-12-04) - no page or form is lost by skipping.
     extra_denylist=["/redirect"],
     # Sanitized-copy-only, per the production-safety correction (2026-12-03):
-    # this must point at the sanitized output scripts/juiceshop_sanitize_
-    # source.py produces, never the raw juiceshop-src/ submodule checkout -
-    # not yet built (Phase 3), so this is a placeholder path until then.
+    # the output of scripts/juiceshop_sanitize_source.py, never the raw
+    # juiceshop-src/ submodule checkout. Its docstring is the written-down
+    # scan-scope rule (fixed 2026-12-04, before any B3 run). Built locally by
+    # running that script, and inside siftpipe-api's image by its Dockerfile's
+    # juiceshop-sanitize build stage.
     source_dir="benchmarks/juiceshop/sanitized-src",
     source_extensions=(".ts",),
     source_exclude_dirs=frozenset({"node_modules", ".git"}),
