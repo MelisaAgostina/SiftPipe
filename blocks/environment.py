@@ -841,6 +841,57 @@ def _wait_for_juiceshop_container(log_fn, timeout):
     )
 
 
+# Real gap found live 2026-12-03: Juice Shop's POST /api/Users/ can return
+# 201 Created before the new user is actually queryable for login - an
+# immediate login attempt gets 401 "Invalid email or password" even with
+# the exact right credentials (confirmed directly via raw HTTP, no browser
+# involved). A fixed few-second delay made it succeed, but a plain sleep
+# doesn't actually know whether it waited long enough - this timeout is
+# generous specifically because it's a ceiling, not a guess: the common
+# case (test_no_op_when_login_already_works_immediately) returns
+# immediately on the very first check.
+JUICESHOP_ACCOUNT_READY_TIMEOUT = 10
+JUICESHOP_ACCOUNT_READY_POLL_INTERVAL = 0.5
+
+
+def _juiceshop_login_works(base_url, email, password):
+    try:
+        resp = requests.post(f"{base_url}/rest/user/login", json={"email": email, "password": password}, timeout=5)
+        return resp.status_code == 200
+    except requests.exceptions.RequestException:
+        return False
+
+
+def _wait_for_juiceshop_account_ready(
+    base_url,
+    email,
+    password,
+    log_fn,
+    timeout=JUICESHOP_ACCOUNT_READY_TIMEOUT,
+    poll_interval=JUICESHOP_ACCOUNT_READY_POLL_INTERVAL,
+):
+    """
+    Polls a real login attempt (not a blind sleep) until it succeeds or
+    `timeout` is reached - see the module-level comment above for the gap
+    this closes. Self-verifying rather than hoping a fixed delay is always
+    enough: the common case (login already works) returns on the very
+    first check, with no sleep at all.
+    """
+    if _juiceshop_login_works(base_url, email, password):
+        return
+    log_fn("[env] Waiting for the Juice Shop account to become usable for login...")
+    start = time.time()
+    while time.time() - start < timeout:
+        time.sleep(poll_interval)
+        if _juiceshop_login_works(base_url, email, password):
+            log_fn(f"[env] Juice Shop account usable after {round(time.time() - start, 1)}s.")
+            return
+    raise RuntimeError(
+        f"[env] Juice Shop account '{email}' still can't log in after {timeout}s - "
+        "the account may not have been created correctly."
+    )
+
+
 def juiceshop_create_test_account(log_fn=print):
     """
     Registers the JUICESHOP_EMAIL/JUICESHOP_PASSWORD account via Juice
@@ -885,14 +936,15 @@ def juiceshop_create_test_account(log_fn=print):
     )
     if register_resp.status_code == 201:
         log_fn(f"[env] Juice Shop test account '{email}' created.")
-        return
-    if register_resp.status_code == 400 and "email" in (register_resp.text or "").lower():
+    elif register_resp.status_code == 400 and "email" in (register_resp.text or "").lower():
         log_fn(f"[env] Juice Shop test account '{email}' already exists - reusing it.")
-        return
-    raise RuntimeError(
-        f"[env] Could not create the Juice Shop test account (HTTP {register_resp.status_code}): "
-        f"{register_resp.text[:200]}"
-    )
+    else:
+        raise RuntimeError(
+            f"[env] Could not create the Juice Shop test account (HTTP {register_resp.status_code}): "
+            f"{register_resp.text[:200]}"
+        )
+
+    _wait_for_juiceshop_account_ready(base_url, email, password, log_fn)
 
 
 def juiceshop_fresh_reset(log_fn=print):
