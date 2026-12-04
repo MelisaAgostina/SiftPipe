@@ -523,6 +523,15 @@ def _enrich(item, dynamic_target, target_taxonomy):
     item.setdefault("action", dynamic_target.get("action"))
     item.setdefault("field_id", dynamic_target.get("field_id"))
     item.setdefault("field_name", dynamic_target.get("field_name"))
+    # Without this, B7's _execute_one() (blocks/dynamic_injector.py) always
+    # reads field_type=None from validated_payloads.json and always calls
+    # page.fill() - even for a real file input, where Playwright raises
+    # "Input of type 'file' cannot be filled" instead of using
+    # set_input_files(). Confirmed live in Juice Shop's Phase 5 measured run
+    # (2026-12-04): both file-upload targets (complain, photo-wall) failed
+    # this way despite _execute_one() and build_prompt() already having a
+    # field_type == "file" branch each - the field never reached either one.
+    item.setdefault("field_type", dynamic_target.get("field_type"))
     item.setdefault("cwe_id", target_taxonomy["cwe_id"])
     item.setdefault("owasp_category", target_taxonomy["owasp_category"])
     item.setdefault("payloads", [])

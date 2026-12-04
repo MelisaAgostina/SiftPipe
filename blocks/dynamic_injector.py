@@ -202,7 +202,33 @@ _TYPE_PLACEHOLDERS = {
 }
 
 
-def _guess_placeholder_value(field_type, name=None, field_id=None, placeholder=None):
+def _numeric_sibling_value(min_attr, max_attr):
+    """A sibling number field with a real `min` (e.g. Juice Shop's mobile
+    number field, min="1000000") rejects the generic placeholder "1" -
+    Angular's own client-side validator keeps the field (and the whole
+    form) invalid, the submit button stays disabled, and the injected
+    payload in every OTHER field of that same form never reaches a real
+    POST. Confirmed live in Juice Shop's Phase 5 measured run (2026-12-04):
+    this was the majority failure cause once the selector-drift bug (see
+    _build_selector()) was fixed and fills actually started succeeding.
+    Picks a value inside [min, max] when either bound is given; "1" stays
+    the default for the common unconstrained case."""
+    try:
+        lo = int(min_attr) if min_attr not in (None, "") else None
+    except ValueError:
+        lo = None
+    try:
+        hi = int(max_attr) if max_attr not in (None, "") else None
+    except ValueError:
+        hi = None
+    if lo is not None:
+        return str(lo)
+    if hi is not None:
+        return str(min(hi, 1))
+    return "1"
+
+
+def _guess_placeholder_value(field_type, name=None, field_id=None, placeholder=None, min_attr=None, max_attr=None):
     """
     Picks a plausible value for a sibling field B7 isn't targeting with the
     payload, so a server-side "this field is required" rejection doesn't
@@ -217,6 +243,8 @@ def _guess_placeholder_value(field_type, name=None, field_id=None, placeholder=N
     for keyword, value in _KEYWORD_PLACEHOLDERS:
         if keyword in haystack:
             return value
+    if (field_type or "").lower() == "number":
+        return _numeric_sibling_value(min_attr, max_attr)
     return _TYPE_PLACEHOLDERS.get((field_type or "").lower(), "test")
 
 
@@ -771,7 +799,11 @@ def _fill_sibling_fields(page, input_selector):
                 name = field.get_attribute("name")
                 field_id = field.get_attribute("id")
                 placeholder = field.get_attribute("placeholder")
-                field.fill(_guess_placeholder_value(field_type or "text", name, field_id, placeholder))
+                min_attr = field.get_attribute("min")
+                max_attr = field.get_attribute("max")
+                field.fill(
+                    _guess_placeholder_value(field_type or "text", name, field_id, placeholder, min_attr, max_attr)
+                )
             except Exception:
                 continue  # one uncooperative field shouldn't stop the rest
     except Exception:
@@ -878,36 +910,63 @@ def _execute_one(
             page.fill(input_selector, payload)
         _fill_sibling_fields(page, input_selector)
 
-        try:
-            with page.expect_response(
-                lambda r: _is_reply_to_attempt(r, target_profile.base_url, payload), timeout=8000
-            ) as response_info:
-                _submit(page, input_selector)
-            posted = response_info.value
-            reply, chain, problem = _resolve_reply(page, posted, target_profile.base_url)
-            result["reply_chain"] = chain
-            if reply is None:
-                # The POST was tied to this attempt but nothing readable
-                # follows from it - not tested, never fall back to some other reply.
-                result["error"] = f"Reply could not be tied to this attempt: {problem}"
-            else:
-                result["status_code"] = reply.status
-                result["reply_url"] = reply.url
-                result["reply_via_redirect"] = reply is not posted
+        # Eagerly read the body of a matching reply the instant Playwright's
+        # "response" event fires - before resuming the Python code below,
+        # and crucially before the SPA's own success handler (its subscribe/
+        # then callback) gets a chance to run and navigate away. Real bug
+        # found live in Juice Shop's Phase 5 measured run (2026-12-04): a
+        # genuine 201 Created from the address form (POST /api/Addresss/)
+        # was lost reading reply.text() a few lines later, after
+        # _submit()'s click had already let the app's own "address created,
+        # go to the address list" handler run and evict Chromium's
+        # per-frame network buffer first - "Protocol error
+        # (Network.getResponseBody): No resource with given identifier
+        # found". Keyed by id(response): the response object itself, not
+        # its URL (a retried or redirected request can share a URL).
+        body_cache = {}
+
+        def _eager_capture_body(response):
+            if _is_reply_to_attempt(response, target_profile.base_url, payload):
                 try:
-                    result["content_type"] = reply.headers.get("content-type", "")
+                    body_cache[id(response)] = response.text()
                 except Exception:
-                    pass  # content_type just stays "" - only used to sharpen XSS detection, never load-bearing
-                try:
-                    result["response_body"] = reply.text()
-                    result["reply_verified"] = True
-                    result["reply_sha256"] = _reply_fingerprint(reply.status, result["response_body"])
-                except Exception as body_err:
-                    result["error"] = f"Could not read response body: {body_err}"
-        except PlaywrightTimeoutError:
-            # Surfaced explicitly instead of silently leaving status_code/response_body
-            # empty, which looked identical to "submitted cleanly, nothing to report".
-            result["error"] = "No matching same-origin POST response carrying this payload observed within 8s"
+                    pass  # the later, explicit .text() retry below reports why, if it also fails
+
+        page.on("response", _eager_capture_body)
+        try:
+            try:
+                with page.expect_response(
+                    lambda r: _is_reply_to_attempt(r, target_profile.base_url, payload), timeout=8000
+                ) as response_info:
+                    _submit(page, input_selector)
+                posted = response_info.value
+                reply, chain, problem = _resolve_reply(page, posted, target_profile.base_url)
+                result["reply_chain"] = chain
+                if reply is None:
+                    # The POST was tied to this attempt but nothing readable
+                    # follows from it - not tested, never fall back to some other reply.
+                    result["error"] = f"Reply could not be tied to this attempt: {problem}"
+                else:
+                    result["status_code"] = reply.status
+                    result["reply_url"] = reply.url
+                    result["reply_via_redirect"] = reply is not posted
+                    try:
+                        result["content_type"] = reply.headers.get("content-type", "")
+                    except Exception:
+                        pass  # content_type just stays "" - only used to sharpen XSS detection, never load-bearing
+                    cached_body = body_cache.get(id(reply))
+                    try:
+                        result["response_body"] = cached_body if cached_body is not None else reply.text()
+                        result["reply_verified"] = True
+                        result["reply_sha256"] = _reply_fingerprint(reply.status, result["response_body"])
+                    except Exception as body_err:
+                        result["error"] = f"Could not read response body: {body_err}"
+            except PlaywrightTimeoutError:
+                # Surfaced explicitly instead of silently leaving status_code/response_body
+                # empty, which looked identical to "submitted cleanly, nothing to report".
+                result["error"] = "No matching same-origin POST response carrying this payload observed within 8s"
+        finally:
+            page.remove_listener("response", _eager_capture_body)
 
         if _navigated_cross_origin(page, target_profile):
             result["navigated_cross_origin"] = True
@@ -1009,6 +1068,42 @@ def _check_action_link(browser, link_url, pid, target_profile, run_id):
     return result
 
 
+_AUTOGENERATED_ID_RE = re.compile(r"^mat-[a-z-]+-\d+$")
+
+
+def _is_autogenerated_id(field_id):
+    """Angular Material's _IdGenerator hands out ids like "mat-input-3" from
+    a single counter for the whole running app, not one scoped to a page's
+    own DOM - it keeps counting across every Material component instantiated
+    earlier in that app's lifecycle (other routes visited first, a shared
+    navbar, etc). A number B4's crawl recorded for one page load can land on
+    a different element - or no element at all - once B7 opens the same
+    route as a fresh page later."""
+    return bool(field_id) and bool(_AUTOGENERATED_ID_RE.match(field_id))
+
+
+_SIGNAL_FORMS_NAME_RE = re.compile(r"^ng\.form\d+\.(.+)$")
+
+
+def _name_selector(field_name):
+    """A field_name is not automatically stable either - Juice Shop's
+    address form (address-create.component.html) sets no `name` in its
+    template at all; it uses Angular's newer Signal Forms `[formField]`
+    directive, which writes its own `name="ng.form<N>.<path>"` from a
+    per-app-lifecycle form-instance counter. Confirmed live in the same
+    Phase 5 run: B4 recorded "ng.form1.fullName" for the fullName field;
+    B7 later found the live element at "ng.form0.mobileNum" - the index
+    moved, same as the mat-input ids above, but <path> is written from the
+    form model's own field structure and stays correct regardless of the
+    index, so match on that suffix instead of the whole autogenerated
+    string. A plain, template-written name (no "ng.formN." prefix - every
+    NaViQ/Mattermost field seen so far) still gets an exact match."""
+    m = _SIGNAL_FORMS_NAME_RE.match(field_name or "")
+    if m:
+        return f"[name$='.{m.group(1)}']"
+    return f"[name='{field_name}']"
+
+
 def _build_selector(field_id, field_name):
     """
     Pure selector-building logic, extracted for testability. Real bug found
@@ -1025,11 +1120,25 @@ def _build_selector(field_id, field_name):
     this, all against the bogus "#unknown" selector. Mattermost's fields
     mostly do have real ids (post_textbox, input_loginId, ...), which is
     why this went unnoticed until a target without that habit showed up.
+
+    Second real bug, caught live in Juice Shop's Phase 5 measured run
+    (2026-12-04): a *present*, non-"unknown" field_id isn't automatically
+    trustworthy - see _is_autogenerated_id()'s docstring. One payload aimed
+    at the "fullName" field (recorded id "mat-input-3") was delivered to the
+    mobileNum field instead, and 34 of 80 other attempts timed out waiting
+    for a "mat-input-N" selector absent from the page B7 actually loaded.
+    When the id looks autogenerated and a real field_name is available, the
+    name wins; the id is still the last resort when no usable name exists,
+    since a stale id beats no selector at all.
     """
-    if field_id and field_id != "unknown":
+    has_id = bool(field_id) and field_id != "unknown"
+    has_name = bool(field_name) and field_name != "unknown"
+    if has_id and not (has_name and _is_autogenerated_id(field_id)):
         return f"#{field_id}"
-    if field_name and field_name != "unknown":
-        return f"[name='{field_name}']"
+    if has_name:
+        return _name_selector(field_name)
+    if has_id:
+        return f"#{field_id}"
     return "textarea"
 
 
