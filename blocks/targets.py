@@ -109,6 +109,23 @@ class TargetProfile:
     # no behavior change for Mattermost/NaViQ, whose pages may legitimately
     # load cross-origin assets (fonts, CDN scripts) this would break.
     restrict_browser_to_own_origin: bool = False
+    # Phase 2 (2026-12-04), all three default to off - no behavior change
+    # for Mattermost/NaViQ:
+    # - hash_routes: the app routes client-side via the URL fragment
+    #   ("/#/contact"), so B4 treats "#/..." links as distinct pages instead
+    #   of stripping them as in-page anchors (blocks/crawler.py's
+    #   normalize_url()/_skip_href()).
+    # - seed_routes_from_angular_bundle: before following links, B4 queues
+    #   every route the app's own served bundle navigates to
+    #   (crawler.extract_angular_seed_routes) - Angular Material menus only
+    #   render on click and many buttons navigate without an href, so link-
+    #   following alone reached 8 of Juice Shop's 44 routes (measured live).
+    # - crawl_max_pages: per-target override of crawler.DEFAULT_MAX_PAGES
+    #   (None = use the default), so raising one target's budget never
+    #   changes another target's crawl.
+    hash_routes: bool = False
+    seed_routes_from_angular_bundle: bool = False
+    crawl_max_pages: int | None = None
 
     @property
     def base_url(self) -> str:
@@ -345,7 +362,11 @@ JUICESHOP = TargetProfile(
     # dev mode, since Juice Shop's safety properties (juiceshop-net,
     # internal:true) only exist inside the containerized stack.
     supports_fresh_reset=True,
-    extra_denylist=[],
+    # Juice Shop's own "./redirect?to=<external URL>" link: the browser
+    # egress block (restrict_browser_to_own_origin) always stops it, so
+    # following it only ever produced a crawl error that marked every run
+    # "partial" (seen live 2026-12-04) - no page or form is lost by skipping.
+    extra_denylist=["/redirect"],
     # Sanitized-copy-only, per the production-safety correction (2026-12-03):
     # this must point at the sanitized output scripts/juiceshop_sanitize_
     # source.py produces, never the raw juiceshop-src/ submodule checkout -
@@ -365,6 +386,13 @@ JUICESHOP = TargetProfile(
     # Shop can only ever reach Juice Shop itself, never the sidecar or any
     # other internal host - see TargetProfile.restrict_browser_to_own_origin.
     restrict_browser_to_own_origin=True,
+    # Phase 2, user decisions 2026-12-04 - see TargetProfile's own comment.
+    # Seeds = "option B" (routes the app's own code navigates to, ~33 for
+    # v20.5.0; hidden routes like administration/web3-sandbox excluded).
+    # 30 pages = cap chosen to cover nearly all of B in ~5 min of crawl.
+    hash_routes=True,
+    seed_routes_from_angular_bundle=True,
+    crawl_max_pages=30,
 )
 
 

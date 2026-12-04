@@ -1,14 +1,22 @@
 # block 4 dynamic analysis with playwright and chronium
 # Uses credentials from seed.py
 import os
+import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from dotenv import load_dotenv
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from blocks.crawler import DEFAULT_MAX_PAGES, GENERIC_DENYLIST, select_action_links, select_links_to_visit
+from blocks.crawler import (
+    DEFAULT_MAX_PAGES,
+    GENERIC_DENYLIST,
+    extract_angular_seed_routes,
+    is_denylisted,
+    select_action_links,
+    select_links_to_visit,
+)
 from blocks.dynamic_injector import (
     _chromium_launch_args,
     _dismiss_pre_login_dialogs,
@@ -242,6 +250,38 @@ def _goto_with_retry(page, url, attempts=2, **kwargs):
     raise last_exc
 
 
+_SCRIPT_SRC_RE = re.compile(r"""<script[^>]*\bsrc=["']([^"']+\.js)["']""")
+
+
+def _angular_seed_urls(page, target, base_url, denylist):
+    """
+    Seed URLs for a target with seed_routes_from_angular_bundle (Juice Shop,
+    Phase 2): reads the app's served index.html for its script bundles and
+    runs crawler.extract_angular_seed_routes() over them. Fetched with
+    fetch() *inside the page*, not Playwright's page.request - page.request
+    runs in Playwright's own driver, outside Chromium, so it would bypass
+    the browser egress block (_chromium_launch_args); same-origin anyway,
+    but no fetch this pipeline makes for the target should skip that layer.
+
+    The login route itself is dropped: a crawler that is already logged in
+    landing on the login form is not a page of the authenticated app, and
+    _still_authenticated() would misreport it as an expired session.
+    Denylisted URLs are dropped too, same as for discovered links.
+    """
+    fetch_text = "async (u) => { const r = await fetch(u, {credentials: 'same-origin'}); return await r.text(); }"
+    index_html = page.evaluate(fetch_text, f"{base_url}/")
+    bundle = ""
+    for src in _SCRIPT_SRC_RE.findall(index_html):
+        bundle += page.evaluate(fetch_text, urljoin(f"{base_url}/", src)) + "\n"
+    urls = []
+    for route in extract_angular_seed_routes(bundle):
+        url = f"{base_url}/#/{route}"
+        if target.login_path in url or is_denylisted(url, denylist):
+            continue
+        urls.append(url)
+    return urls
+
+
 def discover_attack_surface(target=None, base_url=None, login_id=None, password=None, max_pages=None, run_id=None):
     """
     Logs into `target` (a blocks.targets.TargetProfile; defaults to
@@ -263,7 +303,7 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
     base_url = base_url or target.base_url
     login_id = login_id or target.username
     password = password or target.password
-    max_pages = max_pages or DEFAULT_MAX_PAGES
+    max_pages = max_pages or target.crawl_max_pages or DEFAULT_MAX_PAGES
     run_id = run_id if run_id is not None else "adhoc"
     base = discovery_evidence_dir(target.name, run_id)
 
@@ -462,6 +502,19 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                 visited = set()
                 successful_pages = []
                 queue = [page.url]
+                # Phase 2 (Juice Shop only): seeds go right after the landing
+                # page, in bundle order, and count against max_pages like any
+                # other page. A failed extraction is recorded (run becomes
+                # "partial") and the crawl continues by link-following alone.
+                if target.seed_routes_from_angular_bundle:
+                    try:
+                        seeds = _angular_seed_urls(page, target, base_url, denylist)
+                        queue += [u for u in seeds if u not in queue]
+                        print(f"[B4] {len(seeds)} seed routes from the app's own bundle")
+                    except Exception as seed_error:
+                        msg = f"Could not read seed routes from the app's bundle: {seed_error}"
+                        print(f"[B4] {msg}")
+                        errors.append({"stage": "crawl:seed_routes", "message": msg})
 
                 while queue and len(visited) < max_pages:
                     url = queue.pop(0)
@@ -523,7 +576,12 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                             raise Exception(f"Navigated cross-origin to {page.url} - treated as blocked, not visited")
                         successful_pages.append(url)
 
-                        label = urlsplit(url).path or url
+                        parts = urlsplit(url)
+                        label = parts.path or url
+                        # Hash-routed SPA: every page's path is "/", the
+                        # fragment is what names the page (Phase 2).
+                        if target.hash_routes and parts.fragment.startswith("/"):
+                            label = f"{parts.path or '/'}#{parts.fragment}"
                         print(f"Analyzing page: {label} ({page.url})")
                         attack_surface["forms"].extend(extract_forms(page, label))
 
@@ -559,6 +617,7 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                             denylist,
                             remaining_budget,
                             priority_paths=target.crawl_priority_paths,
+                            hash_routes=target.hash_routes,
                         )
                         # select_links_to_visit only reorders priority links
                         # *within this one page's own batch* - they still land
