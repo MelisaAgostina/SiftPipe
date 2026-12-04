@@ -1030,7 +1030,12 @@ class TestChromiumLaunchArgsForTargetOrigin(unittest.TestCase):
         args = di._chromium_launch_args(target)
         self.assertEqual(len(args), 1)
         self.assertIn("--host-resolver-rules=", args[0])
-        self.assertIn("MAP * 0.0.0.0", args[0])
+        # ~NOTFOUND, not an IP literal like 0.0.0.0 - connecting to 0.0.0.0
+        # can resolve to localhost/loopback on some systems, which would
+        # make "blocked" actually reach services on the browser's own
+        # container (caught by review, 2026-12-03).
+        self.assertIn("MAP * ~NOTFOUND", args[0])
+        self.assertNotIn("0.0.0.0", args[0])
         self.assertIn("EXCLUDE juiceshop", args[0])
 
     def test_uses_the_real_hostname_not_a_hardcoded_one(self):

@@ -224,8 +224,12 @@ def _chromium_launch_args(target):
     """
     Extra Chromium launch args for target.restrict_browser_to_own_origin
     targets (Juice Shop only) - forces every hostname except the target's
-    own to resolve to a dead address (0.0.0.0), so Chromium can never even
-    open a TCP connection to anything else, regardless of request type.
+    own to fail DNS resolution outright (~NOTFOUND, not an IP literal like
+    0.0.0.0 - connecting to 0.0.0.0 can resolve to localhost/loopback on
+    some systems, which would make "blocked" actually reach services on
+    the browser's own container; a resolution failure has no such
+    ambiguity), so Chromium can never even open a TCP connection to
+    anything else, regardless of request type.
 
     This is the fix for a real gap _restrict_context_to_target_origin()
     (context.route()) alone left open, found live 2026-12-03: Juice Shop's
@@ -236,7 +240,19 @@ def _chromium_launch_args(target):
     routed-only restriction let the browser's top-level navigation reach
     the external site anyway. DNS-level blocking catches navigations and
     subresources alike, since nothing can connect at all once the hostname
-    resolves nowhere - confirmed live against this exact redirect.
+    fails to resolve - confirmed live against this exact redirect.
+
+    Known residual gap (flagged by review, not fixed here): a URL that is
+    already an IP literal (e.g. http://169.254.169.254/...) never goes
+    through DNS resolution at all, so this rule does not apply to it -
+    host-resolver-rules only governs hostname lookups. Closing that fully
+    would need network-level egress control (the browser in its own
+    container/namespace with no route to anything but the target) or a
+    proxy with its own allowlist - a bigger change than this session's
+    scope; _restrict_context_to_target_origin()'s context.route() check
+    above still inspects every URL (IP literals included) for ordinary
+    subresource/fetch requests, just not for a redirected top-level
+    navigation to a bare IP.
 
     No-op (empty list) for every target that doesn't opt in - no behavior
     change for Mattermost/NaViQ's browser launches.
@@ -244,7 +260,7 @@ def _chromium_launch_args(target):
     if not target.restrict_browser_to_own_origin:
         return []
     hostname = urlsplit(target.base_url).hostname or ""
-    return [f"--host-resolver-rules=MAP * 0.0.0.0,EXCLUDE {hostname}"]
+    return [f"--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE {hostname}"]
 
 
 def _restrict_context_to_target_origin(context, target):
