@@ -1375,7 +1375,20 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                 link_r = _check_action_link(browser, link_url, link_pid, target_profile, run_id)
                 link_status = link_r.get("status_code")
                 redirected_to_login = target_profile.login_path in (link_r.get("final_url") or "")
-                if link_status is not None and 200 <= link_status < 300 and not redirected_to_login:
+                navigated_cross_origin = link_r.get("navigated_cross_origin")
+                # Sibling-path parity fix (security review, 2026-12-03):
+                # _check_action_link() already computes navigated_cross_origin
+                # (see its own docstring), but this condition never read it -
+                # the same exclusion the auth-probe and payload-loop paths
+                # already apply was missing here, so a GET that reached
+                # another origin could still be misread as a real
+                # Broken_Access_Control finding against THIS target.
+                if (
+                    link_status is not None
+                    and 200 <= link_status < 300
+                    and not redirected_to_login
+                    and not navigated_cross_origin
+                ):
                     anomalies += 1
                     vuln_taxonomy = infer_taxonomy({"vulnerability": "Broken_Access_Control"})
                     link_finding = {
@@ -1392,6 +1405,35 @@ def run_payloads(validated_payloads_path, pipeline_results, target_profile=None,
                         "detections": ["Broken_Access_Control"],
                         "evidence": f"GET {link_url} succeeded (HTTP {link_status}) with no authenticated session at all",
                         "screenshot_path": link_r.get("screenshot_path"),
+                        "video_path": None,
+                        "error": link_r.get("error"),
+                    }
+                    findings.append(link_finding)
+                    with open(f"{base}/dynamic/b7_{link_pid}.json", "w", encoding="utf-8") as fh:
+                        json.dump(link_finding, fh, indent=4)
+                elif navigated_cross_origin:
+                    # Recorded as its own anomaly, same shape as the payload
+                    # loop's "Cross_Origin_Navigation" detection - never
+                    # folded into Broken_Access_Control, which would
+                    # misreport what actually happened (this GET never
+                    # confirmed anything about the link's own access
+                    # control; it left the target entirely).
+                    anomalies += 1
+                    cross_origin_taxonomy = infer_taxonomy({"vulnerability": "Cross_Origin_Navigation"})
+                    link_finding = {
+                        "payload_id": link_pid,
+                        "target": link_url,
+                        "endpoint": link_url,
+                        "field_id": None,
+                        "payload": None,
+                        "vulnerability": "Cross_Origin_Navigation",
+                        "cwe_id": cross_origin_taxonomy["cwe_id"],
+                        "owasp_category": cross_origin_taxonomy["owasp_category"],
+                        "status_code": link_status,
+                        "anomaly_detected": True,
+                        "detections": ["Cross_Origin_Navigation"],
+                        "evidence": f"GET {link_url} navigated to {link_r.get('final_url')}, outside the target's own origin",
+                        "screenshot_path": None,  # redacted - may show the destination's own content, not this target's
                         "video_path": None,
                         "error": link_r.get("error"),
                     }

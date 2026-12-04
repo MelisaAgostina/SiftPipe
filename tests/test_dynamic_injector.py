@@ -920,6 +920,45 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         self.assertEqual(link_finding["cwe_id"], "CWE-284")
         self.assertEqual(link_finding["owasp_category"], "A01")
 
+    def test_action_link_cross_origin_navigation_is_not_broken_access_control(self):
+        """
+        Sibling-path parity fix (security review, 2026-12-03): the auth-
+        probe and payload-loop paths already exclude a cross-origin
+        navigation from being misread as Broken_Access_Control; this one
+        (the action-link GET probe) was missed when that exclusion was
+        first added. A link whose GET reports a real 2xx status but ends
+        up on a different origin must be recorded as its own
+        "Cross_Origin_Navigation" anomaly, never as a real finding about
+        this link's own access control.
+        """
+        link_url = "http://localhost:8065/consultas/leido/5"
+        with open("results/mattermost_attack_surface.json", "w", encoding="utf-8") as f:
+            json.dump({"action_links": [link_url]}, f)
+        restricted_target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://localhost:8065",
+            restrict_browser_to_own_origin=True,
+        )
+
+        result = self._run(
+            [None, None, None],
+            goto_statuses={link_url: 200},
+            goto_final_urls={link_url: "http://evil-cross-origin.example/"},
+            target_profile=restricted_target,
+        )
+
+        self.assertFalse(
+            any(
+                f["payload_id"] == "link_1_anon" and f["vulnerability"] == "Broken_Access_Control"
+                for f in result["findings"]
+            )
+        )
+        cross_origin_finding = next(f for f in result["findings"] if f["payload_id"] == "link_1_anon")
+        self.assertEqual(cross_origin_finding["vulnerability"], "Cross_Origin_Navigation")
+        self.assertIn("Cross_Origin_Navigation", cross_origin_finding["detections"])
+        self.assertIsNone(cross_origin_finding["screenshot_path"])  # redacted
+
     def test_action_link_unauthenticated_rejection_is_not_flagged(self):
         """
         A server-side reject that Playwright itself reports as a raw

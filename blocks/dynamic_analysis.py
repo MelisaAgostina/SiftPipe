@@ -510,6 +510,17 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                             pass
                         if not _still_authenticated(page, target):
                             raise Exception(f"Redirected to {target.login_path} - session no longer valid")
+                        # TOCTOU fix (security review, 2026-12-03): the earlier
+                        # cross-origin check above runs before
+                        # wait_for_load_state's up-to-8s wait, during which the
+                        # page can still navigate again (a delayed client-side
+                        # redirect, or further loading triggered by
+                        # networkidle itself) - re-checked here, immediately
+                        # before this page is actually trusted and scraped,
+                        # closes that window instead of only checking once,
+                        # early, and then trusting a possibly-stale page.url.
+                        if _navigated_cross_origin(page, target):
+                            raise Exception(f"Navigated cross-origin to {page.url} - treated as blocked, not visited")
                         successful_pages.append(url)
 
                         label = urlsplit(url).path or url
