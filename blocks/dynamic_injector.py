@@ -903,11 +903,30 @@ def _execute_one(
 
     try:
         page.goto(page_url, wait_until="domcontentloaded", timeout=15000)
-        page.wait_for_selector(input_selector, timeout=8000)
+        # state="attached" (not the default "visible") - a target can be a real,
+        # server-trusted field that's just not on-screen (e.g. Juice Shop's
+        # `<input hidden type="text" id="userId">`: type="text", so B5's
+        # _UNFILLABLE_FIELD_TYPES check on the `type` attribute doesn't catch
+        # it, but the HTML `hidden` attribute still makes it permanently
+        # non-"visible" to Playwright). That kind of field is itself a real
+        # attack target for mass-assignment/IDOR payloads - a real attacker
+        # edits it via devtools or a raw request, not by typing into a visible
+        # box - so it's fillable here instead of being excluded as out of
+        # scope or timing out trying to satisfy a visibility check that will
+        # never pass.
+        page.wait_for_selector(input_selector, state="attached", timeout=8000)
         if field_type == "file":
             page.set_input_files(input_selector, _file_upload_args(payload))
+        elif page.is_visible(input_selector):
+            page.fill(input_selector, payload, timeout=8000)
         else:
-            page.fill(input_selector, payload)
+            page.eval_on_selector(
+                input_selector,
+                "(el, value) => { el.value = value; "
+                "el.dispatchEvent(new Event('input', { bubbles: true })); "
+                "el.dispatchEvent(new Event('change', { bubbles: true })); }",
+                payload,
+            )
         _fill_sibling_fields(page, input_selector)
 
         # Eagerly read the body of a matching reply the instant Playwright's

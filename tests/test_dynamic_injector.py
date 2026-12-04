@@ -164,9 +164,10 @@ class FakePage:
     # for this exact URL overrides it.
     _DEFAULT_GOTO_FINAL_URLS = {di.MATTERMOST.login_url: f"{di.MATTERMOST.base_url}/channels/town-square"}
 
-    def __init__(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None):
+    def __init__(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None, hidden_selectors=None):
         self._responses = responses
         self._call_idx = 0
+        self._hidden_selectors = hidden_selectors or ()
         self.keyboard = FakeKeyboard()
         self._goto_statuses = goto_statuses or {}
         self._goto_final_urls = {**self._DEFAULT_GOTO_FINAL_URLS, **(goto_final_urls or {})}
@@ -213,8 +214,15 @@ class FakePage:
         if selector == "":
             raise di.PlaywrightTimeoutError('Unexpected token "" while parsing css selector ""')
 
-    def fill(self, selector, value):
+    def fill(self, selector, value, timeout=None):
         self.last_filled = value
+
+    def is_visible(self, selector):
+        return selector not in self._hidden_selectors
+
+    def eval_on_selector(self, selector, script, arg=None):
+        self.last_filled = arg
+        self.last_eval_selector = selector
 
     def set_input_files(self, selector, file_payload):
         # Mirrors fill()'s AUTO_BODY bookkeeping: FakeRequest's AUTO_BODY mode
@@ -2055,6 +2063,48 @@ class TestRedirectReplyChain(unittest.TestCase):
         result = self._attempt([post])
         self.assertFalse(result["reply_verified"])
         self.assertIsNone(result["status_code"])
+
+
+class TestVisuallyHiddenFieldTarget(unittest.TestCase):
+    """A target with the HTML `hidden` attribute (Juice Shop's own
+    `<input hidden type="text" id="userId">`, found live in Phase 5) is
+    `field_type="text"`, not "hidden" - B5's _UNFILLABLE_FIELD_TYPES filter
+    only ever sees the `type` attribute, so this field is never excluded and
+    reaches B7 as a real target. Playwright's default page.fill()
+    actionability check requires Visible, which this field never satisfies,
+    so it used to time out instead of being attacked. It's still a real
+    attack target (mass-assignment/IDOR payloads rely on exactly this kind
+    of server-trusted field being reachable without the visible UI), so B7
+    now sets it directly via JS instead of either excluding it or timing
+    out trying to satisfy a visibility check that can never pass."""
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def test_hidden_attribute_field_is_set_via_eval_not_fill(self):
+        page = FakePage([None], hidden_selectors={"#userId"})
+        browser = FakeBrowser(page)
+        result = di._execute_one(browser, {}, f"{BASE}/contact", "#userId", "1 OR 1=1", "1_1", di.MATTERMOST, "t")
+
+        self.assertEqual(page.last_filled, "1 OR 1=1")
+        self.assertEqual(page.last_eval_selector, "#userId")
+        # No real browser/response here - what's under test is that the fill
+        # itself succeeds via eval instead of raising a selector timeout.
+        self.assertNotIn("selector", (result["error"] or "").lower())
+
+    def test_visible_field_still_uses_fill_not_eval(self):
+        page = FakePage([None])  # nothing in hidden_selectors - behaves as visible
+        browser = FakeBrowser(page)
+        di._execute_one(browser, {}, f"{BASE}/town-square", "#post_textbox", "hello", "1_1", di.MATTERMOST, "t")
+
+        self.assertEqual(page.last_filled, "hello")
+        self.assertFalse(hasattr(page, "last_eval_selector"))
 
 
 class TestRunPayloadsRoutesIdorProbeItems(unittest.TestCase):
