@@ -220,6 +220,11 @@ def _guess_placeholder_value(field_type, name=None, field_id=None, placeholder=N
     return _TYPE_PLACEHOLDERS.get((field_type or "").lower(), "test")
 
 
+# Proxy every non-target request is sent to - see _chromium_launch_args().
+# .invalid is reserved (RFC 6761) and never resolves, so nothing can answer.
+_DEAD_PROXY_HOST = "siftpipe-egress-blocked.invalid"
+
+
 def _chromium_launch_args(target):
     """
     Extra Chromium launch args for target.restrict_browser_to_own_origin
@@ -242,40 +247,66 @@ def _chromium_launch_args(target):
     subresources alike, since nothing can connect at all once the hostname
     fails to resolve - confirmed live against this exact redirect.
 
-    Known residual gap (flagged by review, not fixed here): a URL that is
-    already an IP literal (e.g. http://169.254.169.254/...) never goes
-    through DNS resolution at all, so this rule does not apply to it -
-    host-resolver-rules only governs hostname lookups. Closing that fully
-    would need network-level egress control (the browser in its own
-    container/namespace with no route to anything but the target) or a
-    proxy with its own allowlist - a bigger change than this session's
-    scope; _restrict_context_to_target_origin()'s context.route() check
-    above still inspects every URL (IP literals included) for ordinary
-    subresource/fetch requests, just not for a redirected top-level
-    navigation to a bare IP.
+    The DNS rule alone left two things open (review follow-up, 2026-12-04):
+    it allows the target's whole hostname, so a redirect to another port on
+    that same host still connected (seen live in a probe); and whether it
+    governs a URL that is already an IP literal (e.g.
+    http://169.254.169.254/...) is a Chromium implementation detail rather
+    than something the flag promises. The second pair of args removes
+    both: every request, whatever its host, is sent through a proxy that
+    cannot be reached, and only the target's own host:port bypasses it.
+    The proxy decision is made per request in Chromium's network stack,
+    redirect hops and IP literals included, so any of those fails with
+    ERR_PROXY_CONNECTION_FAILED instead of connecting. Chromium never falls
+    back to a direct connection when a fixed --proxy-server fails.
+      - The proxy host uses the reserved .invalid TLD (RFC 6761: never
+        resolves), and the DNS rule above also maps it to ~NOTFOUND, so
+        there are two independent reasons nothing can answer on it. That
+        doesn't depend on a port happening to be closed, as 127.0.0.1:<port>
+        would.
+      - <-loopback> removes Chromium's built-in "never proxy localhost /
+        127.0.0.1 / [::1]" exception. Without it, a redirect to
+        http://127.0.0.1:8000 would reach siftpipe-api's own listener inside
+        the browser's container.
+      - The bypass entry carries the port when base_url has one, so even
+        another port on the target's own host goes through the dead proxy.
+      - Consequence: base_url must use a non-loopback hostname (Juice Shop
+        is always http://juiceshop:3000). Chromium won't exempt "localhost"
+        once <-loopback> is set, so a localhost base_url would block the
+        target itself - it fails closed, not open.
+
+    _navigated_cross_origin() stays as a detection backstop in case any of
+    this ever stops holding (e.g. a Chromium behavior change).
 
     No-op (empty list) for every target that doesn't opt in - no behavior
     change for Mattermost/NaViQ's browser launches.
     """
     if not target.restrict_browser_to_own_origin:
         return []
-    hostname = urlsplit(target.base_url).hostname or ""
-    return [f"--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE {hostname}"]
+    parts = urlsplit(target.base_url)
+    hostname = parts.hostname or ""
+    bypass_host = f"{hostname}:{parts.port}" if parts.port else hostname
+    return [
+        f"--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE {hostname}",
+        f"--proxy-server=http://{_DEAD_PROXY_HOST}:1",
+        f"--proxy-bypass-list={bypass_host};<-loopback>",
+    ]
 
 
 def _navigated_cross_origin(page, target):
     """
     True if page.url has left target.base_url's origin, for a target that
     opted into restrict_browser_to_own_origin (Juice Shop only) - a
-    detection net for the one case the two preventive layers
+    detection backstop behind the preventive layers
     (_restrict_context_to_target_origin's context.route(),
-    _chromium_launch_args's --host-resolver-rules) can't close: a same-
-    origin-initiated redirect straight to an IP literal never goes through
-    DNS resolution at all, so host-resolver-rules doesn't govern it, and
-    Playwright doesn't re-invoke the route handler for a redirected main-
-    frame navigation the way it does ordinary subresource requests (see
-    _chromium_launch_args()'s own docstring - security-review follow-up,
-    2026-12-03). This never blocks anything by itself; callers use it to
+    _chromium_launch_args's --host-resolver-rules and dead --proxy-server).
+    Added 2026-12-03 for a redirect straight to an IP literal, which
+    context.route() doesn't see (Playwright doesn't re-invoke the route
+    handler for a redirected main-frame navigation) and the DNS rule isn't
+    guaranteed to govern; since 2026-12-04 the proxy layer blocks that case
+    too, so this should never fire - it is kept so that a future Chromium
+    or Playwright change that weakens a preventive layer shows up as a
+    flagged anomaly instead of passing silently. This never blocks anything by itself; callers use it to
     flag a navigation that still got through as an anomaly instead of
     ordinary "visited/attacked the target" output. False (never checked)
     for every target that doesn't opt in.

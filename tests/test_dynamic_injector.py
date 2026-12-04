@@ -1167,7 +1167,7 @@ class TestChromiumLaunchArgsForTargetOrigin(unittest.TestCase):
             restrict_browser_to_own_origin=True,
         )
         args = di._chromium_launch_args(target)
-        self.assertEqual(len(args), 1)
+        self.assertEqual(len(args), 3)
         self.assertIn("--host-resolver-rules=", args[0])
         # ~NOTFOUND, not an IP literal like 0.0.0.0 - connecting to 0.0.0.0
         # can resolve to localhost/loopback on some systems, which would
@@ -1186,6 +1186,37 @@ class TestChromiumLaunchArgsForTargetOrigin(unittest.TestCase):
         )
         args = di._chromium_launch_args(target)
         self.assertIn("EXCLUDE some-other-host", args[0])
+        self.assertEqual(args[2], "--proxy-bypass-list=some-other-host:9000;<-loopback>")
+
+    def test_every_non_target_request_goes_to_an_unreachable_proxy(self):
+        # Review follow-up (2026-12-04): the DNS rule allows the target's
+        # whole hostname (any port) and doesn't promise to cover IP-literal
+        # URLs. Routing everything except the target's exact host:port
+        # through a proxy on a reserved .invalid name closes both - a
+        # redirect to 169.254.169.254 or juiceshop:<other port> fails with
+        # ERR_PROXY_CONNECTION_FAILED (confirmed in a live probe).
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        args = di._chromium_launch_args(target)
+        self.assertEqual(args[1], "--proxy-server=http://siftpipe-egress-blocked.invalid:1")
+        self.assertTrue(di._DEAD_PROXY_HOST.endswith(".invalid"))
+        # Port pinned, and <-loopback> drops Chromium's implicit "never
+        # proxy 127.0.0.1/localhost" exception (else a redirect to
+        # siftpipe-api's own listener would go direct).
+        self.assertEqual(args[2], "--proxy-bypass-list=juiceshop:3000;<-loopback>")
+
+    def test_bypass_entry_has_no_port_when_base_url_has_none(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop",
+            restrict_browser_to_own_origin=True,
+        )
+        self.assertEqual(di._chromium_launch_args(target)[2], "--proxy-bypass-list=juiceshop;<-loopback>")
 
 
 class TestRestrictContextToTargetOrigin(unittest.TestCase):
