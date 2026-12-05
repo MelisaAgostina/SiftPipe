@@ -558,7 +558,8 @@ class ValidatePayloadsRequest(BaseModel):
 
 
 class SetTargetRequest(BaseModel):
-    name: str  # must match a key in blocks.targets.TARGETS ("mattermost" | "naviq")
+    name: str  # must match a key in blocks.targets.TARGETS ("mattermost" | "naviq" | "juiceshop", the
+    # last only present when JUICESHOP_ENABLED=true - see blocks.targets._build_targets())
 
 
 class RunPipelineRequest(BaseModel):
@@ -684,10 +685,12 @@ def environment_health():
 @protected.post("/api/environment/reset")
 def reset_environment():
     """Corre el fresh reset del target activo en background — Mattermost
-    (Docker down, wipe de volúmenes, up, seed) o NaViQ (borra db.sqlite3,
-    migrate, seed, recrea la cuenta de test). Reemplaza a
+    (Docker down, wipe de volúmenes, up, seed), NaViQ (borra db.sqlite3,
+    migrate, seed, recrea la cuenta de test) o Juice Shop (recrea el
+    contenedor vía el sidecar, re-registra la cuenta de test — solo
+    alcanzable si JUICESHOP_ENABLED=true, ver blocks.targets). Reemplaza a
     `python main.py --mode fresh` para quien solo usa la UI."""
-    if ACTIVE_TARGET.name not in ("mattermost", "naviq"):
+    if ACTIVE_TARGET.name not in ("mattermost", "naviq", "juiceshop"):
         raise HTTPException(
             status_code=501,
             detail=f"No fresh-reset implementation for target={ACTIVE_TARGET.name!r}.",

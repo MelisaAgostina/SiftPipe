@@ -6,6 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from blocks.crawler import (
     GENERIC_DENYLIST,
+    extract_angular_seed_routes,
     is_denylisted,
     is_same_origin,
     looks_like_action_link,
@@ -245,6 +246,86 @@ class TestSelectLinksToVisit(unittest.TestCase):
             budget=2,
         )
         self.assertEqual(selected, ["http://x.com/a", "http://x.com/b"])
+
+
+class TestHashRoutes(unittest.TestCase):
+    """
+    Phase 2 (Juice Shop, 2026-12-04): TargetProfile.hash_routes makes
+    "#/..." client-side routes distinct pages. The default (False) must stay
+    byte-for-byte the old behavior - Mattermost/NaViQ never pass it.
+    """
+
+    HREFS = ["#/contact", "#/about", "#top", "#", "/real-page", "mailto:a@b.c"]
+
+    def test_default_still_drops_every_fragment_link(self):
+        selected = select_links_to_visit(
+            self.HREFS, "http://j:3000/#/search", "http://j:3000", set(), GENERIC_DENYLIST, budget=10
+        )
+        self.assertEqual(selected, ["http://j:3000/real-page"])
+
+    def test_hash_routes_admits_client_side_routes_as_distinct_pages(self):
+        selected = select_links_to_visit(
+            self.HREFS, "http://j:3000/#/search", "http://j:3000", set(), GENERIC_DENYLIST, budget=10, hash_routes=True
+        )
+        self.assertEqual(selected, ["http://j:3000/#/contact", "http://j:3000/#/about", "http://j:3000/real-page"])
+
+    def test_hash_routes_still_strips_plain_in_page_anchors(self):
+        self.assertEqual(normalize_url("http://j:3000/page#top", hash_routes=True), "http://j:3000/page")
+        self.assertEqual(normalize_url("http://j:3000/#/contact", hash_routes=True), "http://j:3000/#/contact")
+        self.assertEqual(normalize_url("http://j:3000/#/contact"), "http://j:3000/")
+
+    def test_already_visited_hash_route_is_not_requeued(self):
+        selected = select_links_to_visit(
+            ["#/contact"],
+            "http://j:3000/#/search",
+            "http://j:3000",
+            {"http://j:3000/#/contact"},
+            GENERIC_DENYLIST,
+            budget=10,
+            hash_routes=True,
+        )
+        self.assertEqual(selected, [])
+
+
+class TestExtractAngularSeedRoutes(unittest.TestCase):
+    """
+    crawler.extract_angular_seed_routes() - Phase 2 "option B" seeds: routes
+    the app's own code navigates to AND that are registered, non-parameterized
+    routes. Fixture mimics the minified shapes measured in Juice Shop
+    v20.5.0's real main.js (template consts arrays, router.navigate calls).
+    """
+
+    BUNDLE = (
+        # routing table, including child routes declared relative to a parent
+        "{path:`search`,component:a},{path:`contact`,component:b},{path:`administration`,component:c},"
+        "{path:`privacy-security`,component:d,children:[{path:`change-password`,component:e}]},"
+        "{path:`payment/:entity`,component:f},{path:`**`,component:g},{path:`basket`,component:h},"
+        # unrelated `path:` usage that must not count as a route (cookie options)
+        "{path:v$1(s.path)?s.path:n.path}"
+        # navigation the app's own UI performs
+        "[`mat-button`,``,`routerLink`,`/search`],[`routerLink`,`/contact`],"
+        "[`routerLink`,`/privacy-security/change-password`],[`routerLink`,`/search`],"
+        "this.router.navigate([`/basket`]);this.router.navigate([`/payment`,this.mode]);"
+        "[`routerLink`,`disabled`];"
+    )
+
+    def test_keeps_only_registered_routes_the_app_navigates_to_in_order(self):
+        self.assertEqual(
+            extract_angular_seed_routes(self.BUNDLE),
+            ["search", "contact", "privacy-security/change-password", "basket"],
+        )
+
+    def test_route_nothing_navigates_to_is_never_seeded(self):
+        # "administration" is registered but no routerLink/navigate targets it -
+        # Juice Shop's hidden routes must not be handed to the crawler.
+        self.assertNotIn("administration", extract_angular_seed_routes(self.BUNDLE))
+
+    def test_prefix_of_a_parameterized_route_is_not_seeded(self):
+        # navigate(['/payment', mode]) targets "payment/:entity" - no real id, no seed.
+        self.assertNotIn("payment", extract_angular_seed_routes(self.BUNDLE))
+
+    def test_empty_bundle_gives_no_seeds(self):
+        self.assertEqual(extract_angular_seed_routes(""), [])
 
 
 class TestLooksLikeActionLink(unittest.TestCase):

@@ -1,14 +1,29 @@
 # block 4 dynamic analysis with playwright and chronium
 # Uses credentials from seed.py
 import os
+import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from dotenv import load_dotenv
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from blocks.crawler import DEFAULT_MAX_PAGES, GENERIC_DENYLIST, select_action_links, select_links_to_visit
+from blocks.crawler import (
+    DEFAULT_MAX_PAGES,
+    GENERIC_DENYLIST,
+    extract_angular_seed_routes,
+    is_denylisted,
+    select_action_links,
+    select_links_to_visit,
+)
+from blocks.dynamic_injector import (
+    _chromium_launch_args,
+    _dismiss_pre_login_dialogs,
+    _navigated_cross_origin,
+    _restrict_context_to_target_origin,
+    _wait_for_login_redirect,
+)
 from blocks.mattermost_auth import find_working_selector
 from blocks.targets import MATTERMOST, discovery_evidence_dir
 
@@ -235,6 +250,38 @@ def _goto_with_retry(page, url, attempts=2, **kwargs):
     raise last_exc
 
 
+_SCRIPT_SRC_RE = re.compile(r"""<script[^>]*\bsrc=["']([^"']+\.js)["']""")
+
+
+def _angular_seed_urls(page, target, base_url, denylist):
+    """
+    Seed URLs for a target with seed_routes_from_angular_bundle (Juice Shop,
+    Phase 2): reads the app's served index.html for its script bundles and
+    runs crawler.extract_angular_seed_routes() over them. Fetched with
+    fetch() *inside the page*, not Playwright's page.request - page.request
+    runs in Playwright's own driver, outside Chromium, so it would bypass
+    the browser egress block (_chromium_launch_args); same-origin anyway,
+    but no fetch this pipeline makes for the target should skip that layer.
+
+    The login route itself is dropped: a crawler that is already logged in
+    landing on the login form is not a page of the authenticated app, and
+    _still_authenticated() would misreport it as an expired session.
+    Denylisted URLs are dropped too, same as for discovered links.
+    """
+    fetch_text = "async (u) => { const r = await fetch(u, {credentials: 'same-origin'}); return await r.text(); }"
+    index_html = page.evaluate(fetch_text, f"{base_url}/")
+    bundle = ""
+    for src in _SCRIPT_SRC_RE.findall(index_html):
+        bundle += page.evaluate(fetch_text, urljoin(f"{base_url}/", src)) + "\n"
+    urls = []
+    for route in extract_angular_seed_routes(bundle):
+        url = f"{base_url}/#/{route}"
+        if target.login_path in url or is_denylisted(url, denylist):
+            continue
+        urls.append(url)
+    return urls
+
+
 def discover_attack_surface(target=None, base_url=None, login_id=None, password=None, max_pages=None, run_id=None):
     """
     Logs into `target` (a blocks.targets.TargetProfile; defaults to
@@ -256,7 +303,7 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
     base_url = base_url or target.base_url
     login_id = login_id or target.username
     password = password or target.password
-    max_pages = max_pages or DEFAULT_MAX_PAGES
+    max_pages = max_pages or target.crawl_max_pages or DEFAULT_MAX_PAGES
     run_id = run_id if run_id is not None else "adhoc"
     base = discovery_evidence_dir(target.name, run_id)
 
@@ -273,8 +320,9 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
     os.makedirs(f"{base}/videos", exist_ok=True)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=PLAYWRIGHT_HEADLESS)
+        browser = p.chromium.launch(headless=PLAYWRIGHT_HEADLESS, args=_chromium_launch_args(target))
         context = browser.new_context(record_video_dir=f"{base}/videos/")
+        _restrict_context_to_target_origin(context, target)
         # Mattermost redirects every first-ever page load to /landing (the
         # "View in Browser" vs. "View in Desktop App" interstitial) unless
         # localStorage already has this flag — set before any Mattermost JS
@@ -299,6 +347,7 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
             # --- Login ---
             try:
                 _goto_with_retry(page, target.login_url, wait_until="domcontentloaded")
+                _dismiss_pre_login_dialogs(page, target)
 
                 login_selector = find_working_selector(page, target.login_id_selectors, timeout=20000)
                 password_selector = find_working_selector(page, target.password_selectors, timeout=20000)
@@ -353,8 +402,13 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                 # is always empty (discover_target.py never guesses it, since it
                 # already uses this same URL check for its own success test),
                 # and joining an empty list produced an invalid "" CSS selector.
+                # Polls page.url directly (_wait_for_login_redirect,
+                # blocks/dynamic_injector.py) rather than Playwright's
+                # predicate-based wait_for_url, which can miss a pure
+                # client-side hash-route change - see that function's
+                # docstring for the live-verified Juice Shop gap this closes.
                 try:
-                    page.wait_for_url(lambda url: target.login_path not in url, timeout=LOGIN_REDIRECT_TIMEOUT_MS)
+                    _wait_for_login_redirect(page, target.login_path, timeout_ms=LOGIN_REDIRECT_TIMEOUT_MS)
                 except PlaywrightTimeoutError as timeout_error:
                     raise Exception(
                         _login_stuck_message(target.login_path, LOGIN_REDIRECT_TIMEOUT_MS, timeout_error)
@@ -448,6 +502,19 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                 visited = set()
                 successful_pages = []
                 queue = [page.url]
+                # Phase 2 (Juice Shop only): seeds go right after the landing
+                # page, in bundle order, and count against max_pages like any
+                # other page. A failed extraction is recorded (run becomes
+                # "partial") and the crawl continues by link-following alone.
+                if target.seed_routes_from_angular_bundle:
+                    try:
+                        seeds = _angular_seed_urls(page, target, base_url, denylist)
+                        queue += [u for u in seeds if u not in queue]
+                        print(f"[B4] {len(seeds)} seed routes from the app's own bundle")
+                    except Exception as seed_error:
+                        msg = f"Could not read seed routes from the app's bundle: {seed_error}"
+                        print(f"[B4] {msg}")
+                        errors.append({"stage": "crawl:seed_routes", "message": msg})
 
                 while queue and len(visited) < max_pages:
                     url = queue.pop(0)
@@ -466,6 +533,16 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                         server_error = _server_error_message(response.status if response else None)
                         if server_error:
                             raise Exception(server_error)
+                        # Detection net, not prevention - see _navigated_cross_origin()'s
+                        # own docstring (security-review follow-up, 2026-12-03): a
+                        # navigation that still reached another origin despite both
+                        # preventive layers (context.route(), --host-resolver-rules)
+                        # is recorded as a crawl error, never as an ordinary visited
+                        # page - its forms/links must never be collected or followed.
+                        # Checked before _still_authenticated() below: a cross-origin
+                        # page's own URL is meaningless input to that check.
+                        if _navigated_cross_origin(page, target):
+                            raise Exception(f"Navigated cross-origin to {page.url} - treated as blocked, not visited")
                         # domcontentloaded fires once the initial HTML/JS has loaded,
                         # not once a React SPA has actually rendered its content -
                         # wait_for_mattermost_webapp (blocks/environment.py) already
@@ -486,9 +563,25 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                             pass
                         if not _still_authenticated(page, target):
                             raise Exception(f"Redirected to {target.login_path} - session no longer valid")
+                        # TOCTOU fix (security review, 2026-12-03): the earlier
+                        # cross-origin check above runs before
+                        # wait_for_load_state's up-to-8s wait, during which the
+                        # page can still navigate again (a delayed client-side
+                        # redirect, or further loading triggered by
+                        # networkidle itself) - re-checked here, immediately
+                        # before this page is actually trusted and scraped,
+                        # closes that window instead of only checking once,
+                        # early, and then trusting a possibly-stale page.url.
+                        if _navigated_cross_origin(page, target):
+                            raise Exception(f"Navigated cross-origin to {page.url} - treated as blocked, not visited")
                         successful_pages.append(url)
 
-                        label = urlsplit(url).path or url
+                        parts = urlsplit(url)
+                        label = parts.path or url
+                        # Hash-routed SPA: every page's path is "/", the
+                        # fragment is what names the page (Phase 2).
+                        if target.hash_routes and parts.fragment.startswith("/"):
+                            label = f"{parts.path or '/'}#{parts.fragment}"
                         print(f"Analyzing page: {label} ({page.url})")
                         attack_surface["forms"].extend(extract_forms(page, label))
 
@@ -524,6 +617,7 @@ def discover_attack_surface(target=None, base_url=None, login_id=None, password=
                             denylist,
                             remaining_budget,
                             priority_paths=target.crawl_priority_paths,
+                            hash_routes=target.hash_routes,
                         )
                         # select_links_to_visit only reorders priority links
                         # *within this one page's own batch* - they still land

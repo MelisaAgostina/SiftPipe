@@ -2,10 +2,12 @@ import os
 import subprocess
 
 
-def _compose_base_cmd(compose_files: list[str]) -> list[str]:
+def _compose_base_cmd(compose_files: list[str], profile: str | None = None) -> list[str]:
     cmd = ["docker", "compose"]
     for f in compose_files:
         cmd += ["-f", f]
+    if profile:
+        cmd += ["--profile", profile]
     return cmd
 
 
@@ -21,6 +23,24 @@ def compose_up_services(repo_root: str, compose_files: list[str], services: list
 
 def compose_restart_service(repo_root: str, compose_files: list[str], service: str) -> None:
     cmd = _compose_base_cmd(compose_files) + ["restart", service]
+    subprocess.run(cmd, cwd=repo_root, check=True, capture_output=True, text=True)
+
+
+def compose_recreate_service(
+    repo_root: str, compose_files: list[str], service: str, profile: str | None = None
+) -> None:
+    """
+    Unlike compose_restart_service() (same container, same writable layer -
+    fine for naviq, which keeps its state in a bind-mounted db.sqlite3
+    outside that layer), this is for a service whose state lives ONLY in
+    its own container layer (Juice Shop: no bind-mounted data volume, by
+    production-safety design) - restarting it would leave old state in
+    place; `--force-recreate` discards the container and starts a fresh one
+    from the image. `profile` is required for a compose-profile-gated
+    service (e.g. "juiceshop") - without --profile <name>, compose doesn't
+    manage that service at all, profiled-out by default.
+    """
+    cmd = _compose_base_cmd(compose_files, profile=profile) + ["up", "-d", "--force-recreate", service]
     subprocess.run(cmd, cwd=repo_root, check=True, capture_output=True, text=True)
 
 
