@@ -86,6 +86,46 @@ class TargetProfile:
     # denylisted path can never become reachable by being "prioritized".
     # Defaults to empty: no behavior change for a target that doesn't set it.
     crawl_priority_paths: tuple = ()
+    # CSS selectors for pre-login overlay dialogs (cookie consent, a welcome
+    # banner, ...) that B4/B7 should click-dismiss, in this order, before
+    # ever touching the login form - verified live against Juice Shop
+    # v20.5.0 (2026-12-03): both a cookie-consent banner
+    # ("a.cc-dismiss") and a "Welcome to OWASP Juice Shop!" modal
+    # ("button[aria-label='Close Welcome Banner']") cover the login form on
+    # first load, before Mattermost/NaViQ have anything analogous. Best-
+    # effort at the call site: a selector that doesn't match (dialog already
+    # dismissed, or a target that doesn't have one) is skipped, never an
+    # error. Defaults to empty - no behavior change for Mattermost/NaViQ.
+    pre_login_dismiss_selectors: tuple = ()
+    # When True, every Playwright BrowserContext driven against this target
+    # (B4 and B7 alike) aborts any request that isn't same-origin with
+    # base_url - added after an automated security review (2026-12-03):
+    # the browser that attacks a target runs inside siftpipe-api itself,
+    # which also holds the pipeline's own secrets and reach to the sidecar
+    # (control-net). For a deliberately, extensively vulnerable target like
+    # Juice Shop, restricting its browser to "can only ever talk to the
+    # thing it's attacking" is a much stronger property than trying to
+    # enumerate which internal hosts to block by name. Defaults to False -
+    # no behavior change for Mattermost/NaViQ, whose pages may legitimately
+    # load cross-origin assets (fonts, CDN scripts) this would break.
+    restrict_browser_to_own_origin: bool = False
+    # Phase 2 (2026-12-04), all three default to off - no behavior change
+    # for Mattermost/NaViQ:
+    # - hash_routes: the app routes client-side via the URL fragment
+    #   ("/#/contact"), so B4 treats "#/..." links as distinct pages instead
+    #   of stripping them as in-page anchors (blocks/crawler.py's
+    #   normalize_url()/_skip_href()).
+    # - seed_routes_from_angular_bundle: before following links, B4 queues
+    #   every route the app's own served bundle navigates to
+    #   (crawler.extract_angular_seed_routes) - Angular Material menus only
+    #   render on click and many buttons navigate without an href, so link-
+    #   following alone reached 8 of Juice Shop's 44 routes (measured live).
+    # - crawl_max_pages: per-target override of crawler.DEFAULT_MAX_PAGES
+    #   (None = use the default), so raising one target's budget never
+    #   changes another target's crawl.
+    hash_routes: bool = False
+    seed_routes_from_angular_bundle: bool = False
+    crawl_max_pages: int | None = None
 
     @property
     def base_url(self) -> str:
@@ -280,7 +320,105 @@ NAVIQ = TargetProfile(
     crawl_priority_paths=("/navitools/",),
 )
 
-TARGETS = {p.name: p for p in (MATTERMOST, NAVIQ)}
+# Third target (measurement-against-answer-key use case, not a
+# generalization claim the way NaViQ was - see benchmarks/juiceshop/).
+# Deliberately hidden from TARGETS (built below) unless JUICESHOP_ENABLED is
+# exactly "true", so a deploy of main that forgets to set it never shows a
+# target whose container isn't even running - see _build_targets().
+#
+# login_path is "/#/login", not "/login": Juice Shop is an Angular SPA using
+# hash-based routing (confirmed live 2026-12-03 against v20.5.0 -
+# http://127.0.0.1:3000/#/login is the real login URL). The existing
+# "target.login_path not in page.url" authenticated-check (blocks/
+# dynamic_analysis.py's _still_authenticated(), blocks/dynamic_injector.py's
+# _login()) is a plain substring test, so this works unchanged: after a real
+# login the URL becomes .../#/search (verified live), which doesn't contain
+# "/#/login".
+#
+# Selectors (input#email, input#password, button#loginButton) read directly
+# off the live DOM (2026-12-03), not guessed from memory. authenticated_
+# selectors is left empty: both B4 and B7 already replaced their per-target
+# DOM check with the URL-based one above (see NAVIQ's own comment on this -
+# the field is unused dead code there too), and leaving it empty here is
+# more honest than inventing a selector this session didn't actually verify
+# as a reliable "definitely logged in" signal.
+JUICESHOP = TargetProfile(
+    name="juiceshop",
+    display_name="Juice Shop",
+    stack_label="OWASP Juice Shop v20.5.0 · Docker (network-isolated)",
+    base_url_env="JUICESHOP_URL",
+    base_url_default="http://127.0.0.1:3000",
+    login_path="/#/login",
+    login_id_selectors=["input#email"],
+    password_selectors=["input#password"],
+    submit_selectors=["button#loginButton"],
+    username_env="JUICESHOP_EMAIL",
+    username_default="siftpipe_test@example.local",
+    password_env="JUICESHOP_PASSWORD",
+    password_default="",
+    authenticated_selectors=[],
+    # Reset = recreate the container (blocks/environment.py::
+    # juiceshop_fresh_reset) - sidecar-only by design, never a bare local-
+    # dev mode, since Juice Shop's safety properties (juiceshop-net,
+    # internal:true) only exist inside the containerized stack.
+    supports_fresh_reset=True,
+    # Juice Shop's own "./redirect?to=<external URL>" link: the browser
+    # egress block (restrict_browser_to_own_origin) always stops it, so
+    # following it only ever produced a crawl error that marked every run
+    # "partial" (seen live 2026-12-04) - no page or form is lost by skipping.
+    extra_denylist=["/redirect"],
+    # Sanitized-copy-only, per the production-safety correction (2026-12-03):
+    # the output of scripts/juiceshop_sanitize_source.py, never the raw
+    # juiceshop-src/ submodule checkout. Its docstring is the written-down
+    # scan-scope rule (fixed 2026-12-04, before any B3 run). Built locally by
+    # running that script, and inside siftpipe-api's image by its Dockerfile's
+    # juiceshop-sanitize build stage.
+    source_dir="benchmarks/juiceshop/sanitized-src",
+    source_extensions=(".ts",),
+    source_exclude_dirs=frozenset({"node_modules", ".git"}),
+    source_relevant_dirs=None,
+    source_exclude_file_suffixes=frozenset({".spec.ts"}),
+    # Verified live 2026-12-03: a cookie-consent banner ("a.cc-dismiss") and
+    # a "Welcome to OWASP Juice Shop!" modal (Close Welcome Banner button)
+    # both cover the page on first load. Dismissed in this order - welcome
+    # banner first, then cookie consent - matching what was confirmed
+    # working live; see TargetProfile.pre_login_dismiss_selectors above.
+    pre_login_dismiss_selectors=("button[aria-label='Close Welcome Banner']", "a.cc-dismiss"),
+    # Security-review mitigation (2026-12-03): the browser attacking Juice
+    # Shop can only ever reach Juice Shop itself, never the sidecar or any
+    # other internal host - see TargetProfile.restrict_browser_to_own_origin.
+    restrict_browser_to_own_origin=True,
+    # Phase 2, user decisions 2026-12-04 - see TargetProfile's own comment.
+    # Seeds = "option B" (routes the app's own code navigates to, ~33 for
+    # v20.5.0; hidden routes like administration/web3-sandbox excluded).
+    # 30 pages = cap chosen to cover nearly all of B in ~5 min of crawl.
+    hash_routes=True,
+    seed_routes_from_angular_bundle=True,
+    crawl_max_pages=30,
+)
+
+
+def _build_targets(juiceshop_enabled=None):
+    """
+    The TARGETS dict every caller uses - including api.py's own
+    TARGETS.values() (the UI's "available targets" listing reads that
+    directly, not get_target()), which is why Juice Shop's visibility has
+    to be decided here, not inside get_target() alone.
+
+    juiceshop_enabled=None reads JUICESHOP_ENABLED from the environment
+    (the real behavior, used by the module-level TARGETS assignment below).
+    Passing True/False directly is what tests use instead of reloading this
+    module to flip the env var before import time runs.
+    """
+    if juiceshop_enabled is None:
+        juiceshop_enabled = os.getenv("JUICESHOP_ENABLED", "false").strip().lower() == "true"
+    profiles = [MATTERMOST, NAVIQ]
+    if juiceshop_enabled:
+        profiles.append(JUICESHOP)
+    return {p.name: p for p in profiles}
+
+
+TARGETS = _build_targets()
 DEFAULT_TARGET = "mattermost"
 
 

@@ -2,6 +2,9 @@
 venv
 ui/node_modules
 naviq-src
+# Juice Shop answer key + local sanitized copy - never in any build context.
+# The image builds its own sanitized copy from juiceshop-src/ instead.
+benchmarks
 .env
 results
 evidence

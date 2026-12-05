@@ -55,10 +55,21 @@ def _sidecar_url():
 
 
 def _sidecar_post(path):
-    """POSTs a fixed reset endpoint on the sidecar; raises RuntimeError with the reason on any failure."""
+    """
+    POSTs a fixed reset endpoint on the sidecar; raises RuntimeError with the
+    reason on any failure. Sends the shared-secret header the sidecar now
+    requires on every route except /health (added after an automated
+    security review flagged every sidecar route as unauthenticated - see
+    sidecar/app.py::require_shared_secret) - fails closed on this side too
+    if the secret isn't configured, rather than sending an empty header
+    that would just read as an ordinary auth failure in the logs.
+    """
+    secret = os.getenv("SIDECAR_SHARED_SECRET")
+    if not secret:
+        raise RuntimeError("[env] SIDECAR_SHARED_SECRET is not set - cannot authenticate to the reset sidecar.")
     url = f"{_sidecar_url()}{path}"
     try:
-        resp = requests.post(url, timeout=SIDECAR_REQUEST_TIMEOUT)
+        resp = requests.post(url, timeout=SIDECAR_REQUEST_TIMEOUT, headers={"X-Sidecar-Secret": secret})
     except requests.exceptions.RequestException as e:
         raise RuntimeError(f"[env] Could not reach the reset sidecar at {url}: {e}") from e
     if resp.status_code != 200:
@@ -794,6 +805,179 @@ def fresh_reset(log_fn=print, interactive=True):
     log_fn("=== FRESH RESET COMPLETED ===\n")
 
 
+# --- Juice Shop (third target, measurement-against-answer-key use case) ---
+# Sidecar-only by design (production-safety decision, 2026-12-03): Juice
+# Shop's isolation properties (juiceshop-net, internal:true - see
+# docker-compose.yml) only exist inside the containerized stack, so unlike
+# Mattermost/NaViQ there is no bare-local-dev fallback here at all.
+JUICESHOP_URL = os.getenv("JUICESHOP_URL", "http://127.0.0.1:3000")
+# Verified live 2026-12-03: a fresh official v20.5.0 container answers "/"
+# within a few seconds - nothing like Mattermost's Docker+Postgres boot or
+# NaViQ's reinstall-on-every-start entrypoint, so this stays small.
+JUICESHOP_CONTAINER_READY_TIMEOUT = 90
+
+
+def _juiceshop_server_reachable():
+    try:
+        return requests.get(JUICESHOP_URL, timeout=3).status_code == 200
+    except requests.exceptions.RequestException:
+        return False
+
+
+def _wait_for_juiceshop_container(log_fn, timeout):
+    if _juiceshop_server_reachable():
+        log_fn("[env] Juice Shop container already reachable.")
+        return
+    log_fn("[env] Waiting for the Juice Shop container to be reachable...")
+    start = time.time()
+    while time.time() - start < timeout:
+        if _juiceshop_server_reachable():
+            log_fn(f"[env] Juice Shop container ready after {round(time.time() - start, 1)}s.")
+            return
+        time.sleep(2)
+    raise TimeoutError(
+        f"[env] Juice Shop container did not respond at {JUICESHOP_URL} within {timeout}s. "
+        "Check 'docker compose logs juiceshop' on the server."
+    )
+
+
+# Real gap found live 2026-12-03: Juice Shop's POST /api/Users/ can return
+# 201 Created before the new user is actually queryable for login - an
+# immediate login attempt gets 401 "Invalid email or password" even with
+# the exact right credentials (confirmed directly via raw HTTP, no browser
+# involved). A fixed few-second delay made it succeed, but a plain sleep
+# doesn't actually know whether it waited long enough - this timeout is
+# generous specifically because it's a ceiling, not a guess: the common
+# case (test_no_op_when_login_already_works_immediately) returns
+# immediately on the very first check.
+JUICESHOP_ACCOUNT_READY_TIMEOUT = 10
+JUICESHOP_ACCOUNT_READY_POLL_INTERVAL = 0.5
+
+
+def _juiceshop_login_works(base_url, email, password):
+    try:
+        resp = requests.post(f"{base_url}/rest/user/login", json={"email": email, "password": password}, timeout=5)
+        return resp.status_code == 200
+    except requests.exceptions.RequestException:
+        return False
+
+
+def _wait_for_juiceshop_account_ready(
+    base_url,
+    email,
+    password,
+    log_fn,
+    timeout=JUICESHOP_ACCOUNT_READY_TIMEOUT,
+    poll_interval=JUICESHOP_ACCOUNT_READY_POLL_INTERVAL,
+):
+    """
+    Polls a real login attempt (not a blind sleep) until it succeeds or
+    `timeout` is reached - see the module-level comment above for the gap
+    this closes. Self-verifying rather than hoping a fixed delay is always
+    enough: the common case (login already works) returns on the very
+    first check, with no sleep at all.
+    """
+    if _juiceshop_login_works(base_url, email, password):
+        return
+    log_fn("[env] Waiting for the Juice Shop account to become usable for login...")
+    start = time.time()
+    while time.time() - start < timeout:
+        time.sleep(poll_interval)
+        if _juiceshop_login_works(base_url, email, password):
+            log_fn(f"[env] Juice Shop account usable after {round(time.time() - start, 1)}s.")
+            return
+    raise RuntimeError(
+        f"[env] Juice Shop account '{email}' still can't log in after {timeout}s - "
+        "the account may not have been created correctly."
+    )
+
+
+def juiceshop_create_test_account(log_fn=print):
+    """
+    Registers the JUICESHOP_EMAIL/JUICESHOP_PASSWORD account via Juice
+    Shop's own real POST /api/Users/ endpoint - confirmed live 2026-12-03
+    against v20.5.0 (not guessed from training data): the exact body shape
+    {email, password, passwordRepeat, securityQuestion: {id},
+    securityAnswer}, success is HTTP 201, and a duplicate email comes back
+    HTTP 400 with {"errors": [{"field": "email", "message": "email must be
+    unique"}]} - treated as "already seeded", not an error, the same
+    "safe to call again" property naviq_create_test_account() has via its
+    own get_or_create().
+
+    The security question's id comes from GET /api/SecurityQuestions/'s
+    first entry - mechanical ("whichever the API lists first"), not a
+    hand-picked question text, and robust to a future Juice Shop version
+    renumbering or reordering its questions.
+    """
+    base_url = os.getenv("JUICESHOP_URL", JUICESHOP_URL)
+    email = os.getenv("JUICESHOP_EMAIL", "siftpipe_test@example.local")
+    password = os.getenv("JUICESHOP_PASSWORD")
+    if not password:
+        raise RuntimeError("[env] JUICESHOP_PASSWORD is not set in .env - cannot create the Juice Shop test account.")
+
+    log_fn("[env] Fetching Juice Shop's security questions...")
+    questions_resp = requests.get(f"{base_url}/api/SecurityQuestions/", timeout=10)
+    questions = (questions_resp.json() or {}).get("data") or []
+    if not questions:
+        raise RuntimeError(f"[env] Juice Shop returned no security questions (HTTP {questions_resp.status_code}).")
+    question_id = questions[0]["id"]
+
+    log_fn(f"[env] Registering/confirming Juice Shop test account '{email}'...")
+    register_resp = requests.post(
+        f"{base_url}/api/Users/",
+        json={
+            "email": email,
+            "password": password,
+            "passwordRepeat": password,
+            "securityQuestion": {"id": question_id},
+            "securityAnswer": "siftpipe",
+        },
+        timeout=10,
+    )
+    if register_resp.status_code == 201:
+        log_fn(f"[env] Juice Shop test account '{email}' created.")
+    elif register_resp.status_code == 400 and "email" in (register_resp.text or "").lower():
+        log_fn(f"[env] Juice Shop test account '{email}' already exists - reusing it.")
+    else:
+        raise RuntimeError(
+            f"[env] Could not create the Juice Shop test account (HTTP {register_resp.status_code}): "
+            f"{register_resp.text[:200]}"
+        )
+
+    _wait_for_juiceshop_account_ready(base_url, email, password, log_fn)
+
+
+def juiceshop_fresh_reset(log_fn=print):
+    """
+    Juice Shop's fresh-start sequence: recreate the container (via the
+    sidecar's /juiceshop/reset, which does `docker compose up -d
+    --force-recreate juiceshop` - a plain restart would keep the same
+    container layer and its in-memory/sqlite state, since juiceshop has no
+    bind-mounted data volume by design), wait for it to answer, register the
+    test account fresh (its DB was just wiped by the recreate), then clear
+    SiftPipe's own old results (shared with every other target's reset).
+
+    Sidecar-only, deliberately: Juice Shop's safety properties only exist
+    inside the containerized stack (docker-compose.yml's juiceshop-net),
+    so unlike fresh_reset()/naviq_fresh_reset() there is no local-Docker-CLI
+    branch to fall back to - raises clearly instead of trying to improvise
+    an equally-safe equivalent outside that stack.
+    """
+    log_fn("\n=== INITIATING JUICE SHOP FRESH RESET ===")
+    if not _sidecar_url():
+        raise RuntimeError(
+            "[env] Juice Shop only resets inside the containerized stack (./deploy.sh up, with "
+            "JUICESHOP_ENABLED=true) - there is no bare-local-dev mode for it, by design: its network "
+            "isolation (docker-compose.yml's juiceshop-net) only exists there."
+        )
+    log_fn("[env] Asking the sidecar to reset Juice Shop (recreate container)...")
+    _sidecar_post("/juiceshop/reset")
+    _wait_for_juiceshop_container(log_fn, JUICESHOP_CONTAINER_READY_TIMEOUT)
+    juiceshop_create_test_account(log_fn=log_fn)
+    clear_results_folder(log_fn=log_fn)
+    log_fn("=== JUICE SHOP FRESH RESET COMPLETED ===\n")
+
+
 def dispatch_fresh_reset(target, log_fn=print, interactive=True):
     """Picks fresh_reset() vs naviq_fresh_reset() by target.name - shared
     dispatch previously written out independently in main.py's CLI --mode
@@ -814,5 +998,7 @@ def dispatch_fresh_reset(target, log_fn=print, interactive=True):
         # the pipeline from the frontend only) made that a hard blocker
         # instead of a developer convenience trade-off.
         naviq_fresh_reset(log_fn=log_fn)
+    elif target.name == "juiceshop":
+        juiceshop_fresh_reset(log_fn=log_fn)
     else:
         raise ValueError(f"No fresh-reset implementation for target={target.name!r}.")

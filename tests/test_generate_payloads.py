@@ -758,6 +758,14 @@ class TestGeneratePayloads(unittest.TestCase):
         self.assertEqual(item["field_id"], "q")
         self.assertEqual(item["page_url"], "http://x/search")
         self.assertEqual(item["payloads"], ["<script>alert(1)</script>"])
+        # Real bug found live in Juice Shop's Phase 5 measured run
+        # (2026-12-04): field_type was never copied into the saved item, so
+        # B7's _execute_one() always read field_type=None back from
+        # validated_payloads.json and called page.fill() even on real file
+        # inputs - "Input of type 'file' cannot be filled" - despite both
+        # build_prompt() and _execute_one() already having their own
+        # field_type == "file" branch.
+        self.assertEqual(item["field_type"], "text")
         # No related static finding for this target (B3_static.json wasn't
         # written in this fixture) -> taxonomy fields default to None.
         self.assertIsNone(item["cwe_id"])

@@ -167,7 +167,7 @@ class TestStopNaviqServer(unittest.TestCase):
         mock_process.terminate.assert_not_called()
 
 
-SIDECAR_ENV = {"SIDECAR_URL": "http://sidecar:8080"}
+SIDECAR_ENV = {"SIDECAR_URL": "http://sidecar:8080", "SIDECAR_SHARED_SECRET": "test-shared-secret"}
 
 
 def _without_sidecar_env():
@@ -191,14 +191,31 @@ class TestSidecarUrl(unittest.TestCase):
 
 
 class TestSidecarPost(unittest.TestCase):
-    def test_posts_to_the_fixed_endpoint_with_a_timeout(self):
+    def test_posts_to_the_fixed_endpoint_with_a_timeout_and_the_shared_secret(self):
         with (
             patch.dict(os.environ, SIDECAR_ENV),
             patch.object(env.requests, "post", return_value=MagicMock(status_code=200)) as mock_post,
         ):
             env._sidecar_post("/naviq/reset")
 
-        mock_post.assert_called_once_with("http://sidecar:8080/naviq/reset", timeout=env.SIDECAR_REQUEST_TIMEOUT)
+        mock_post.assert_called_once_with(
+            "http://sidecar:8080/naviq/reset",
+            timeout=env.SIDECAR_REQUEST_TIMEOUT,
+            headers={"X-Sidecar-Secret": "test-shared-secret"},
+        )
+
+    def test_missing_shared_secret_raises_a_clear_error_before_posting(self):
+        # Fails closed on the caller's side too, not just the sidecar's -
+        # a request sent with an empty header is indistinguishable from a
+        # real auth failure in the logs, so this should never be attempted.
+        env_without_secret = {"SIDECAR_URL": "http://sidecar:8080"}
+        with (
+            patch.dict(os.environ, env_without_secret, clear=True),
+            patch.object(env.requests, "post") as mock_post,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "SIDECAR_SHARED_SECRET"):
+                env._sidecar_post("/naviq/reset")
+        mock_post.assert_not_called()
 
     def test_non_200_raises_with_the_status(self):
         response = MagicMock(status_code=500, text="Internal Server Error")
@@ -555,6 +572,229 @@ class TestWaitForMattermostWebapp(unittest.TestCase):
         page.close.assert_called()
         context.close.assert_called_once()
         browser.close.assert_called_once()
+
+
+class TestJuiceshopCreateTestAccount(unittest.TestCase):
+    """
+    blocks/environment.py::juiceshop_create_test_account() - registers the
+    pipeline's test account via the live POST /api/Users/ API (confirmed
+    live 2026-12-03 against v20.5.0: {email, password, passwordRepeat,
+    securityQuestion: {id}, securityAnswer}), after fetching the first
+    entry of GET /api/SecurityQuestions/ for the id - mechanical ("first in
+    the API's own order"), not a hand-picked question text, and version-
+    robust against a future Juice Shop renumbering its questions.
+    """
+
+    def setUp(self):
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "JUICESHOP_URL": "http://juiceshop-test:3000",
+                "JUICESHOP_EMAIL": "siftpipe_test@example.local",
+                "JUICESHOP_PASSWORD": "SiftPipeTest_2026!",
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+
+    def _questions_resp(self, question_id=7):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"status": "success", "data": [{"id": question_id, "question": "..."}]}
+        return resp
+
+    def _dispatching_post(self, register_resp, login_resp=None):
+        """
+        A fake requests.post() that answers differently per endpoint - real
+        gap this models: juiceshop_create_test_account() now also POSTs to
+        /rest/user/login (the readiness check, see
+        TestJuiceshopAccountReadyAfterCreate below), so a single shared
+        return_value for every POST call (the old shape of these tests)
+        would make the readiness check see the registration response
+        instead of a real login result. login_resp defaults to a 200 -
+        "login already works", the common case these registration-focused
+        tests don't care about - so the readiness check resolves
+        immediately without needing its own setup in each of them.
+        """
+        login_resp = login_resp or MagicMock(status_code=200)
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/rest/user/login"):
+                return login_resp
+            return register_resp
+
+        return fake_post
+
+    def test_fetches_the_first_security_question_and_registers(self):
+        register_resp = MagicMock(status_code=201)
+
+        with (
+            patch.object(env.requests, "get", return_value=self._questions_resp(question_id=7)) as get,
+            patch.object(env.requests, "post", side_effect=self._dispatching_post(register_resp)) as post,
+        ):
+            env.juiceshop_create_test_account(log_fn=lambda *a: None)
+
+        get.assert_called_once_with("http://juiceshop-test:3000/api/SecurityQuestions/", timeout=10)
+        register_call = next(c for c in post.call_args_list if c.args[0].endswith("/api/Users/"))
+        url, kwargs = register_call.args[0], register_call.kwargs
+        self.assertEqual(url, "http://juiceshop-test:3000/api/Users/")
+        body = kwargs["json"]
+        self.assertEqual(body["email"], "siftpipe_test@example.local")
+        self.assertEqual(body["password"], "SiftPipeTest_2026!")
+        self.assertEqual(body["passwordRepeat"], "SiftPipeTest_2026!")
+        self.assertEqual(body["securityQuestion"], {"id": 7})
+        self.assertTrue(body["securityAnswer"])
+
+    def test_treats_duplicate_email_as_already_seeded_not_an_error(self):
+        duplicate_resp = MagicMock(
+            status_code=400,
+            text='{"message":"Validation error","errors":[{"field":"email","message":"email must be unique"}]}',
+        )
+
+        with (
+            patch.object(env.requests, "get", return_value=self._questions_resp()),
+            patch.object(env.requests, "post", side_effect=self._dispatching_post(duplicate_resp)),
+        ):
+            env.juiceshop_create_test_account(log_fn=lambda *a: None)  # must not raise
+
+    def test_raises_on_any_other_registration_failure(self):
+        error_resp = MagicMock(status_code=500, text="Internal Server Error")
+
+        with (
+            patch.object(env.requests, "get", return_value=self._questions_resp()),
+            patch.object(env.requests, "post", side_effect=self._dispatching_post(error_resp)),
+        ):
+            with self.assertRaises(RuntimeError):
+                env.juiceshop_create_test_account(log_fn=lambda *a: None)
+
+    def test_raises_if_no_security_questions_are_returned(self):
+        empty_resp = MagicMock(status_code=200)
+        empty_resp.json.return_value = {"status": "success", "data": []}
+
+        with patch.object(env.requests, "get", return_value=empty_resp):
+            with self.assertRaises(RuntimeError):
+                env.juiceshop_create_test_account(log_fn=lambda *a: None)
+
+
+class TestJuiceshopAccountReadyAfterCreate(unittest.TestCase):
+    """
+    juiceshop_create_test_account() now confirms the account can actually
+    log in before returning - real gap found live 2026-12-03: Juice Shop's
+    POST /api/Users/ can return 201 Created before the new user is
+    actually queryable for login, so an immediate login attempt gets 401
+    "Invalid email or password" even with the exact right credentials
+    (confirmed directly via raw HTTP with no browser involved - a fixed
+    few-second delay made it succeed). Polls a real login attempt instead
+    of a blind sleep, so this is self-verifying rather than hoping a fixed
+    delay is always enough on a slower box.
+    """
+
+    def setUp(self):
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "JUICESHOP_URL": "http://juiceshop-test:3000",
+                "JUICESHOP_EMAIL": "siftpipe_test@example.local",
+                "JUICESHOP_PASSWORD": "SiftPipeTest_2026!",
+            },
+        )
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+
+    def _questions_resp(self):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"status": "success", "data": [{"id": 7}]}
+        return resp
+
+    def test_polls_login_until_it_succeeds_after_a_fresh_registration(self):
+        register_resp = MagicMock(status_code=201)
+        login_results = iter([MagicMock(status_code=401), MagicMock(status_code=401), MagicMock(status_code=200)])
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/api/Users/"):
+                return register_resp
+            return next(login_results)
+
+        with (
+            patch.object(env.requests, "get", return_value=self._questions_resp()),
+            patch.object(env.requests, "post", side_effect=fake_post) as post,
+            patch.object(env.time, "sleep"),
+        ):
+            env.juiceshop_create_test_account(log_fn=lambda *a: None)  # must not raise
+
+        login_calls = [c for c in post.call_args_list if c.args[0].endswith("/rest/user/login")]
+        self.assertEqual(len(login_calls), 3)  # the two 401s plus the 200 that ended the poll
+
+    def test_raises_if_the_account_never_becomes_usable(self):
+        register_resp = MagicMock(status_code=201)
+        always_401 = MagicMock(status_code=401)
+
+        def fake_post(url, **kwargs):
+            if url.endswith("/api/Users/"):
+                return register_resp
+            return always_401
+
+        with (
+            patch.object(env.requests, "get", return_value=self._questions_resp()),
+            patch.object(env.requests, "post", side_effect=fake_post),
+            patch.object(env.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "still can't log in"):
+                env._wait_for_juiceshop_account_ready(
+                    "http://juiceshop-test:3000",
+                    "siftpipe_test@example.local",
+                    "SiftPipeTest_2026!",
+                    log_fn=lambda *a: None,
+                    timeout=0.02,
+                    poll_interval=0.005,
+                )
+
+    def test_no_op_when_login_already_works_immediately(self):
+        with (
+            patch.object(env.requests, "post", return_value=MagicMock(status_code=200)) as post,
+            patch.object(env.time, "sleep") as sleep,
+        ):
+            env._wait_for_juiceshop_account_ready(
+                "http://juiceshop-test:3000",
+                "siftpipe_test@example.local",
+                "SiftPipeTest_2026!",
+                log_fn=lambda *a: None,
+            )
+        post.assert_called_once()
+        sleep.assert_not_called()
+
+
+class TestJuiceshopFreshReset(unittest.TestCase):
+    """
+    juiceshop_fresh_reset() is sidecar-only by design (production-safety
+    decision, 2026-12-03): Juice Shop's isolation properties only exist
+    inside the containerized stack, so unlike Mattermost/NaViQ there is no
+    bare-local-dev fallback - it must raise a clear error instead of
+    silently doing something unsafe when no sidecar is configured.
+    """
+
+    def test_raises_clearly_when_no_sidecar_is_configured(self):
+        with _without_sidecar_env():
+            with self.assertRaisesRegex(RuntimeError, "containerized stack"):
+                env.juiceshop_fresh_reset(log_fn=lambda *a: None)
+
+    def test_sidecar_mode_resets_waits_seeds_and_clears_results(self):
+        with (
+            patch.dict(os.environ, SIDECAR_ENV),
+            patch.object(env, "_sidecar_post") as post,
+            patch.object(env, "_wait_for_juiceshop_container") as wait,
+            patch.object(env, "juiceshop_create_test_account") as seed,
+            patch.object(env, "clear_results_folder") as clear,
+        ):
+            env.juiceshop_fresh_reset(log_fn=lambda *a: None)
+
+        post.assert_called_once_with("/juiceshop/reset")
+        wait.assert_called_once()
+        seed.assert_called_once()
+        clear.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -113,6 +113,8 @@ class FakeExpectResponse:
             if resp is None:
                 continue
             resp.request._auto_payload = self._page.last_filled
+            for listener in self._page._response_listeners:
+                listener(resp)
             if self._predicate(resp):
                 self._info.value = resp
                 return False
@@ -150,15 +152,41 @@ class FakePage:
     this dict, matching every existing caller that never redirects.
     """
 
-    def __init__(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None):
+    # Default landing page for Mattermost's own login URL: most tests in
+    # this file use _login() purely as unavoidable setup overhead before
+    # testing something else (payload execution, detection rules, ...) and
+    # never cared how login's URL settles - the old page.wait_for_url()
+    # stub was a complete no-op, so they got that behavior for free. The
+    # real check that replaced it (_wait_for_login_redirect, blocks/
+    # dynamic_injector.py) actually reads page.url, so a fake whose url
+    # never leaves the login page now has to say so - this default means
+    # most tests still don't have to. A caller's own goto_final_urls entry
+    # for this exact URL overrides it.
+    _DEFAULT_GOTO_FINAL_URLS = {di.MATTERMOST.login_url: f"{di.MATTERMOST.base_url}/channels/town-square"}
+
+    def __init__(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None, hidden_selectors=None):
         self._responses = responses
         self._call_idx = 0
+        self._hidden_selectors = hidden_selectors or ()
         self.keyboard = FakeKeyboard()
         self._goto_statuses = goto_statuses or {}
-        self._goto_final_urls = goto_final_urls or {}
+        self._goto_final_urls = {**self._DEFAULT_GOTO_FINAL_URLS, **(goto_final_urls or {})}
         self._goto_errors = goto_errors or {}
         self.url = ""
         self.last_filled = ""
+        # Models Playwright's page.on("response", ...)/remove_listener() -
+        # FakeExpectResponse.__exit__ fires these for every response in a
+        # burst, the same event real Playwright dispatches both to an
+        # explicit listener and to expect_response()'s own predicate match.
+        self._response_listeners = []
+
+    def on(self, event, handler):
+        if event == "response":
+            self._response_listeners.append(handler)
+
+    def remove_listener(self, event, handler):
+        if event == "response" and handler in self._response_listeners:
+            self._response_listeners.remove(handler)
 
     def _next_response(self):
         if self._call_idx < len(self._responses):
@@ -186,8 +214,15 @@ class FakePage:
         if selector == "":
             raise di.PlaywrightTimeoutError('Unexpected token "" while parsing css selector ""')
 
-    def fill(self, selector, value):
+    def fill(self, selector, value, timeout=None):
         self.last_filled = value
+
+    def is_visible(self, selector):
+        return selector not in self._hidden_selectors
+
+    def eval_on_selector(self, selector, script, arg=None):
+        self.last_filled = arg
+        self.last_eval_selector = selector
 
     def set_input_files(self, selector, file_payload):
         # Mirrors fill()'s AUTO_BODY bookkeeping: FakeRequest's AUTO_BODY mode
@@ -222,6 +257,15 @@ class FakeBrowser:
     def new_context(self, **kwargs):
         return self
 
+    def route(self, pattern, handler):
+        # No-op: FakePage's own goto_final_urls already models "this
+        # attempt ended up cross-origin" directly (see
+        # test_cross_origin_navigation_is_flagged_for_a_restricted_target),
+        # so this fake doesn't need to actually enforce routing - it only
+        # has to not crash when _restrict_context_to_target_origin() calls
+        # context.route() on an opted-in target.
+        pass
+
     def new_page(self):
         return self._page
 
@@ -239,7 +283,8 @@ class FakeChromium:
     def __init__(self, page):
         self._page = page
 
-    def launch(self, headless=False):
+    def launch(self, headless=False, args=None):
+        self.last_launch_args = args
         return FakeBrowser(self._page)
 
 
@@ -297,14 +342,14 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         os.chdir(self._cwd)
         self._tmp.cleanup()
 
-    def _run(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None):
+    def _run(self, responses, goto_statuses=None, goto_final_urls=None, goto_errors=None, target_profile=None):
         page = FakePage(responses, goto_statuses, goto_final_urls, goto_errors)
 
         def fake_sync_playwright():
             return FakeSyncPlaywright(page)
 
         with patch.object(di, "sync_playwright", fake_sync_playwright):
-            return di.run_payloads(self.validated_path, {})
+            return di.run_payloads(self.validated_path, {}, target_profile=target_profile)
 
     def test_findings_carry_the_static_finding_id_of_their_payload_set(self):
         with open(self.validated_path, "w", encoding="utf-8") as f:
@@ -780,6 +825,38 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         self.assertEqual(probe["owasp_category"], "A01")
         self.assertEqual(result["anomalies_found"], 1)
 
+    def test_cross_origin_navigation_is_flagged_for_a_restricted_target(self):
+        """
+        End-to-end regression for the security-review follow-up
+        (2026-12-03): when the target opted into
+        restrict_browser_to_own_origin (Juice Shop), a payload attempt whose
+        page ended up on a different origin - the one case the preventive
+        layers (context.route(), --host-resolver-rules) can't always catch
+        - is flagged as "Cross_Origin_Navigation", not silently treated as
+        an ordinary clean attempt. False/absent for every target that
+        doesn't opt in (every other test in this class, all using the
+        default MATTERMOST profile).
+        """
+        restricted_target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://localhost:8065",
+            restrict_browser_to_own_origin=True,
+        )
+        responses = [None, None, None]  # no reply needed for this to matter
+
+        result = self._run(
+            responses,
+            goto_final_urls={"http://localhost:8065/town-square": "http://evil-cross-origin.example/"},
+            target_profile=restricted_target,
+        )
+
+        payload_findings = [f for f in result["findings"] if not f["payload_id"].endswith("_anon")]
+        self.assertTrue(payload_findings)
+        for finding in payload_findings:
+            self.assertIn("Cross_Origin_Navigation", finding["detections"])
+        self.assertEqual(result["anomalies_found"], len(payload_findings))
+
     def test_shell_metachar_payload_with_command_output_is_detected(self):
         """
         Command_Injection requires BOTH sides: a shell metacharacter in the
@@ -866,6 +943,45 @@ class TestRunPayloadsWithFakeBrowser(unittest.TestCase):
         self.assertEqual(link_finding["cwe_id"], "CWE-284")
         self.assertEqual(link_finding["owasp_category"], "A01")
 
+    def test_action_link_cross_origin_navigation_is_not_broken_access_control(self):
+        """
+        Sibling-path parity fix (security review, 2026-12-03): the auth-
+        probe and payload-loop paths already exclude a cross-origin
+        navigation from being misread as Broken_Access_Control; this one
+        (the action-link GET probe) was missed when that exclusion was
+        first added. A link whose GET reports a real 2xx status but ends
+        up on a different origin must be recorded as its own
+        "Cross_Origin_Navigation" anomaly, never as a real finding about
+        this link's own access control.
+        """
+        link_url = "http://localhost:8065/consultas/leido/5"
+        with open("results/mattermost_attack_surface.json", "w", encoding="utf-8") as f:
+            json.dump({"action_links": [link_url]}, f)
+        restricted_target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://localhost:8065",
+            restrict_browser_to_own_origin=True,
+        )
+
+        result = self._run(
+            [None, None, None],
+            goto_statuses={link_url: 200},
+            goto_final_urls={link_url: "http://evil-cross-origin.example/"},
+            target_profile=restricted_target,
+        )
+
+        self.assertFalse(
+            any(
+                f["payload_id"] == "link_1_anon" and f["vulnerability"] == "Broken_Access_Control"
+                for f in result["findings"]
+            )
+        )
+        cross_origin_finding = next(f for f in result["findings"] if f["payload_id"] == "link_1_anon")
+        self.assertEqual(cross_origin_finding["vulnerability"], "Cross_Origin_Navigation")
+        self.assertIn("Cross_Origin_Navigation", cross_origin_finding["detections"])
+        self.assertIsNone(cross_origin_finding["screenshot_path"])  # redacted
+
     def test_action_link_unauthenticated_rejection_is_not_flagged(self):
         """
         A server-side reject that Playwright itself reports as a raw
@@ -932,6 +1048,424 @@ class TestLoginWithoutAuthenticatedSelectors(unittest.TestCase):
         di._login(page, target)  # crashed before the fix: ", ".join([]) -> invalid "" CSS selector
 
 
+class _RecordingDismissLocator:
+    """Minimal double for page.locator(selector) used only by
+    TestDismissPreLoginDialogs below - deliberately not reusing the shared
+    FakePage/FakeLocator above, which hard-codes a single generic
+    FakeLocator with no per-selector behavior (every existing test relies
+    on that genericness for the submit-button fallback path)."""
+
+    def __init__(self, page, selector):
+        self._page = page
+        self._selector = selector
+
+    def click(self, timeout=None):
+        if self._selector not in self._page.present_selectors:
+            raise di.PlaywrightTimeoutError(f"no element matching {self._selector!r}")
+        self._page.clicked.append(self._selector)
+
+
+class _DismissFakePage:
+    def __init__(self, present_selectors=()):
+        self.present_selectors = set(present_selectors)
+        self.clicked = []
+
+    def locator(self, selector):
+        return _RecordingDismissLocator(self, selector)
+
+
+class _FakeRoute:
+    """Minimal double for Playwright's Route object - just enough for
+    _restrict_context_to_target_origin()'s own unit tests."""
+
+    def __init__(self, url):
+        self.request = type("_Req", (), {"url": url})()
+        self.continued = False
+        self.aborted = False
+
+    def continue_(self):
+        self.continued = True
+
+    def abort(self):
+        self.aborted = True
+
+
+class _FakeContext:
+    """Minimal double for a Playwright BrowserContext - records the handler
+    passed to .route() so a test can drive it directly against fake routes,
+    without needing a real browser."""
+
+    def __init__(self):
+        self.routed_pattern = None
+        self.handler = None
+
+    def route(self, pattern, handler):
+        self.routed_pattern = pattern
+        self.handler = handler
+
+
+class _FakePageWithUrl:
+    """Minimal double for _navigated_cross_origin()'s own unit tests - just
+    needs a mutable .url attribute."""
+
+    def __init__(self, url):
+        self.url = url
+
+
+class TestNavigatedCrossOrigin(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_navigated_cross_origin() - a detection net
+    for the one case _restrict_context_to_target_origin() (context.route())
+    and _chromium_launch_args() (--host-resolver-rules) can't prevent
+    outright: a same-origin-initiated redirect straight to an IP literal
+    never goes through DNS resolution, so host-resolver-rules doesn't
+    govern it, and Playwright doesn't re-invoke the route handler for a
+    redirected main-frame navigation the way it does ordinary subresource
+    requests - see _chromium_launch_args()'s own docstring for the full
+    reasoning (security-review follow-up, 2026-12-03). This doesn't block
+    anything; it just means a navigation that still got through despite
+    both preventive layers is flagged as an anomaly instead of ordinary
+    "visited/attacked the target" output.
+    """
+
+    def test_false_when_the_target_does_not_opt_in(self):
+        page = _FakePageWithUrl("http://sidecar:8080/health")
+        self.assertFalse(di._navigated_cross_origin(page, di.MATTERMOST))
+
+    def test_false_for_a_same_origin_url(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        page = _FakePageWithUrl("http://juiceshop:3000/#/search")
+        self.assertFalse(di._navigated_cross_origin(page, target))
+
+    def test_true_for_a_cross_origin_url(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        page = _FakePageWithUrl("http://sidecar:8080/health")
+        self.assertTrue(di._navigated_cross_origin(page, target))
+
+    def test_true_for_an_ip_literal_the_other_layers_cannot_catch(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        page = _FakePageWithUrl("http://169.254.169.254/latest/meta-data/")
+        self.assertTrue(di._navigated_cross_origin(page, target))
+
+
+class TestChromiumLaunchArgsForTargetOrigin(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_chromium_launch_args() - the real fix for a
+    gap _restrict_context_to_target_origin() (context.route()) alone left
+    open, found live 2026-12-03: Juice Shop's own "/redirect?to=..." link is
+    a same-origin request that responds with a server-side redirect to an
+    external site - Playwright's context.route() does not re-invoke the
+    handler for that redirect's main-frame navigation the way it does for
+    ordinary subresource requests, so the browser's top-level navigation
+    reached the external site anyway even with routing active. DNS-level
+    blocking (--host-resolver-rules) stops the TCP connection itself before
+    Chromium can navigate anywhere, catching navigations and subresources
+    alike - confirmed live against this exact redirect, and confirmed the
+    target's own hostname stays reachable.
+    """
+
+    def test_no_args_when_the_target_does_not_opt_in(self):
+        self.assertEqual(di._chromium_launch_args(di.MATTERMOST), [])
+
+    def test_maps_everything_to_a_dead_address_except_the_targets_own_host(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        args = di._chromium_launch_args(target)
+        self.assertEqual(len(args), 3)
+        self.assertIn("--host-resolver-rules=", args[0])
+        # ~NOTFOUND, not an IP literal like 0.0.0.0 - connecting to 0.0.0.0
+        # can resolve to localhost/loopback on some systems, which would
+        # make "blocked" actually reach services on the browser's own
+        # container (caught by review, 2026-12-03).
+        self.assertIn("MAP * ~NOTFOUND", args[0])
+        self.assertNotIn("0.0.0.0", args[0])
+        self.assertIn("EXCLUDE juiceshop", args[0])
+
+    def test_uses_the_real_hostname_not_a_hardcoded_one(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://some-other-host:9000",
+            restrict_browser_to_own_origin=True,
+        )
+        args = di._chromium_launch_args(target)
+        self.assertIn("EXCLUDE some-other-host", args[0])
+        self.assertEqual(args[2], "--proxy-bypass-list=some-other-host:9000;<-loopback>")
+
+    def test_every_non_target_request_goes_to_an_unreachable_proxy(self):
+        # Review follow-up (2026-12-04): the DNS rule allows the target's
+        # whole hostname (any port) and doesn't promise to cover IP-literal
+        # URLs. Routing everything except the target's exact host:port
+        # through a proxy on a reserved .invalid name closes both - a
+        # redirect to 169.254.169.254 or juiceshop:<other port> fails with
+        # ERR_PROXY_CONNECTION_FAILED (confirmed in a live probe).
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        args = di._chromium_launch_args(target)
+        self.assertEqual(args[1], "--proxy-server=http://siftpipe-egress-blocked.invalid:1")
+        self.assertTrue(di._DEAD_PROXY_HOST.endswith(".invalid"))
+        # Port pinned, and <-loopback> drops Chromium's implicit "never
+        # proxy 127.0.0.1/localhost" exception (else a redirect to
+        # siftpipe-api's own listener would go direct).
+        self.assertEqual(args[2], "--proxy-bypass-list=juiceshop:3000;<-loopback>")
+
+    def test_bypass_entry_has_no_port_when_base_url_has_none(self):
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop",
+            restrict_browser_to_own_origin=True,
+        )
+        self.assertEqual(di._chromium_launch_args(target)[2], "--proxy-bypass-list=juiceshop;<-loopback>")
+
+
+class TestRestrictContextToTargetOrigin(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_restrict_context_to_target_origin() -
+    security-review mitigation (2026-12-03): when TargetProfile.
+    restrict_browser_to_own_origin is set (Juice Shop only), every request
+    a context makes that isn't same-origin with the target gets aborted,
+    so the browser attacking a deliberately vulnerable target can never
+    reach the sidecar or any other internal host, regardless of what that
+    target's pages try to load or redirect to. False/empty for Mattermost/
+    NaViQ, so this must be a complete no-op for them.
+    """
+
+    def test_no_op_when_the_target_does_not_opt_in(self):
+        context = _FakeContext()
+        di._restrict_context_to_target_origin(context, di.MATTERMOST)
+        self.assertIsNone(context.handler)
+
+    def test_registers_a_route_handler_when_opted_in(self):
+        context = _FakeContext()
+        target = dataclasses.replace(di.MATTERMOST, restrict_browser_to_own_origin=True)
+        di._restrict_context_to_target_origin(context, target)
+        self.assertIsNotNone(context.handler)
+        self.assertEqual(context.routed_pattern, "**/*")
+
+    def test_same_origin_request_is_allowed_through(self):
+        context = _FakeContext()
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        di._restrict_context_to_target_origin(context, target)
+        route = _FakeRoute("http://juiceshop:3000/#/login")
+        context.handler(route)
+        self.assertTrue(route.continued)
+        self.assertFalse(route.aborted)
+
+    def test_cross_origin_request_is_aborted(self):
+        context = _FakeContext()
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        di._restrict_context_to_target_origin(context, target)
+        route = _FakeRoute("http://sidecar:8080/juiceshop/reset")
+        context.handler(route)
+        self.assertTrue(route.aborted)
+        self.assertFalse(route.continued)
+
+    def test_redirect_style_external_link_is_also_aborted(self):
+        # Real gap seen live against Juice Shop (2026-12-03): its own
+        # "/redirect?to=..." link sends the browser to an external
+        # third-party site - this must be blocked the same as any other
+        # cross-origin request, not special-cased as "just a redirect".
+        context = _FakeContext()
+        target = dataclasses.replace(
+            di.MATTERMOST,
+            base_url_env="_TEST_UNUSED_BASE_URL_ENV",
+            base_url_default="http://juiceshop:3000",
+            restrict_browser_to_own_origin=True,
+        )
+        di._restrict_context_to_target_origin(context, target)
+        route = _FakeRoute("https://github.com/juice-shop/juice-shop")
+        context.handler(route)
+        self.assertTrue(route.aborted)
+
+
+class TestDismissPreLoginDialogs(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_dismiss_pre_login_dialogs() - best-effort
+    click-through for TargetProfile.pre_login_dismiss_selectors (Juice
+    Shop's cookie-consent banner + welcome modal; empty tuple for Mattermost/
+    NaViQ, so this is a no-op for them - verified live 2026-12-03).
+    """
+
+    def test_empty_selectors_is_a_no_op(self):
+        page = _DismissFakePage(present_selectors=())
+        di._dismiss_pre_login_dialogs(page, dataclasses.replace(di.MATTERMOST, pre_login_dismiss_selectors=()))
+        self.assertEqual(page.clicked, [])
+
+    def test_clicks_each_present_selector_in_order(self):
+        page = _DismissFakePage(present_selectors=("a", "b"))
+        target = dataclasses.replace(di.MATTERMOST, pre_login_dismiss_selectors=("a", "b"))
+        di._dismiss_pre_login_dialogs(page, target)
+        self.assertEqual(page.clicked, ["a", "b"])
+
+    def test_a_missing_dialog_does_not_stop_the_others(self):
+        page = _DismissFakePage(present_selectors=("b",))  # "a" never appears
+        target = dataclasses.replace(di.MATTERMOST, pre_login_dismiss_selectors=("a", "b"))
+        di._dismiss_pre_login_dialogs(page, target)  # must not raise
+        self.assertEqual(page.clicked, ["b"])
+
+
+class _FakeUrl:
+    """Minimal double for _wait_for_login_redirect()'s own unit tests - a
+    mutable `.url` plus a `wait_for_timeout` that counts its own calls, so a
+    test can say "the URL changes after N polls" without needing a real
+    Playwright page at all."""
+
+    def __init__(self, start_url, redirect_after_polls=None, redirect_url=None):
+        self.url = start_url
+        self._redirect_after_polls = redirect_after_polls
+        self._redirect_url = redirect_url
+        self.poll_count = 0
+
+    def wait_for_timeout(self, ms):
+        self.poll_count += 1
+        if self._redirect_after_polls is not None and self.poll_count >= self._redirect_after_polls:
+            self.url = self._redirect_url
+
+
+class TestWaitForLoginRedirect(unittest.TestCase):
+    """
+    blocks/dynamic_injector.py::_wait_for_login_redirect() - real gap found
+    live 2026-12-03 against Juice Shop (Angular/hash routing): after a
+    successful login, page.url updated to .../#/search within 0.5s, but the
+    old page.wait_for_url(lambda url: target.login_path not in url,
+    timeout=...) still timed out at 15s - Playwright's predicate-based
+    wait_for_url waits for a real navigation event, which a pure
+    client-side hash change never fires, even though page.url is already
+    correct and readable. This polls page.url directly instead - the same
+    plain string-containment signal _still_authenticated() (blocks/
+    dynamic_analysis.py) already uses successfully for every target.
+    """
+
+    def test_returns_immediately_if_already_past_login(self):
+        page = _FakeUrl(start_url="http://x/dashboard")
+        di._wait_for_login_redirect(page, login_path="/login", timeout_ms=1000)
+        self.assertEqual(page.poll_count, 0)
+
+    def test_returns_once_the_url_changes_after_some_polls(self):
+        page = _FakeUrl(start_url="http://x/login", redirect_after_polls=3, redirect_url="http://x/dashboard")
+        di._wait_for_login_redirect(page, login_path="/login", timeout_ms=5000, poll_interval_ms=1)
+        self.assertEqual(page.url, "http://x/dashboard")
+        self.assertGreaterEqual(page.poll_count, 3)
+
+    def test_raises_if_the_url_never_changes(self):
+        page = _FakeUrl(start_url="http://x/login")  # never redirects
+        with self.assertRaises(di.PlaywrightTimeoutError):
+            di._wait_for_login_redirect(page, login_path="/login", timeout_ms=20, poll_interval_ms=5)
+
+    def test_hash_route_substring_works_the_same_way(self):
+        # The exact shape confirmed live against Juice Shop: login_path is
+        # "/#/login", and the post-login URL is "http://x/#/search" - a
+        # plain substring check handles this with no special hash-routing
+        # logic of its own, same as _still_authenticated() already relies
+        # on for every target.
+        page = _FakeUrl(start_url="http://x/#/login", redirect_after_polls=1, redirect_url="http://x/#/search")
+        di._wait_for_login_redirect(page, login_path="/#/login", timeout_ms=5000, poll_interval_ms=1)
+        self.assertEqual(page.url, "http://x/#/search")
+
+
+class TestLoginRedirectRegressionAcrossTargets(unittest.TestCase):
+    """
+    Regression coverage for the wait_for_url -> _wait_for_login_redirect
+    switch, run against Mattermost's and NaViQ's real profiles (not just
+    Juice Shop's) - the point of this class per the approved fix: prove the
+    polling replacement still works for a plain server-driven redirect
+    (Mattermost/NaViQ), not only the hash-route case it was built for.
+    """
+
+    class _FakePageWithDeferredRedirect(FakePage):
+        """FakePage whose .url flips to `redirect_url` once wait_for_timeout
+        has been called `delay_polls` times - models the SPA-style "URL
+        changes without a Playwright navigation event" case generically,
+        so the same test shape works for every target's login_path."""
+
+        def __init__(self, *args, redirect_url, delay_polls=1, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._redirect_url = redirect_url
+            self._delay_polls = delay_polls
+            self._poll_count = 0
+
+        def wait_for_timeout(self, ms):
+            self._poll_count += 1
+            if self._poll_count >= self._delay_polls:
+                self.url = self._redirect_url
+
+    def _run_login(self, target, post_login_url):
+        page = self._FakePageWithDeferredRedirect(responses=[], redirect_url=post_login_url)
+        di._login(page, target)
+        return page
+
+    def test_mattermost_login_still_succeeds(self):
+        page = self._run_login(di.MATTERMOST, post_login_url="http://localhost:8065/channels/town-square")
+        self.assertNotIn(di.MATTERMOST.login_path, page.url)
+
+    def test_naviq_login_still_succeeds(self):
+        from blocks.targets import NAVIQ
+
+        page = self._run_login(NAVIQ, post_login_url="http://127.0.0.1:8001/navitools/")
+        self.assertNotIn(NAVIQ.login_path, page.url)
+
+    def test_juiceshop_login_still_succeeds(self):
+        from blocks.targets import JUICESHOP
+
+        page = self._run_login(JUICESHOP, post_login_url="http://127.0.0.1:3000/#/search")
+        self.assertNotIn(JUICESHOP.login_path, page.url)
+
+    def test_a_login_that_never_redirects_still_raises(self):
+        # NaViQ, not Mattermost: FakePage's own default goto_final_urls
+        # (above) only redirects Mattermost's login URL for every OTHER
+        # test's convenience - using NaViQ here means this test's own
+        # "never redirects" setup (delay_polls far beyond what the short
+        # timeout below allows) isn't pre-empted by that default, so this
+        # genuinely exercises the "still stuck on the login page" path.
+        from blocks.targets import NAVIQ
+
+        page = self._FakePageWithDeferredRedirect(
+            responses=[], redirect_url="http://127.0.0.1:8001/navitools/", delay_polls=10**6
+        )
+        original = di._wait_for_login_redirect
+        with patch.object(
+            di,
+            "_wait_for_login_redirect",
+            side_effect=lambda p, login_path, **kw: original(p, login_path, timeout_ms=20, poll_interval_ms=1),
+        ):
+            with self.assertRaises(di.PlaywrightTimeoutError):
+                di._login(page, NAVIQ)
+
+
 class TestBuildSelector(unittest.TestCase):
     """
     Real bug found live during Phase 4 Task 4.2's verification run against
@@ -956,6 +1490,43 @@ class TestBuildSelector(unittest.TestCase):
 
     def test_missing_both_falls_back_to_textarea(self):
         self.assertEqual(di._build_selector(None, None), "textarea")
+
+
+class TestBuildSelectorAutogeneratedId(unittest.TestCase):
+    """Real bug found live in Juice Shop's Phase 5 measured run (2026-12-04):
+    a present, non-"unknown" field_id isn't automatically trustworthy when
+    it looks like one of Angular Material's own autogenerated ids
+    ("mat-input-3") - see _is_autogenerated_id()'s docstring."""
+
+    def test_autogenerated_id_with_a_plain_name_prefers_the_name(self):
+        self.assertEqual(di._build_selector("mat-input-9", "first_name"), "[name='first_name']")
+
+    def test_autogenerated_id_with_no_usable_name_falls_back_to_the_id(self):
+        self.assertEqual(di._build_selector("mat-input-9", "unknown"), "#mat-input-9")
+        self.assertEqual(di._build_selector("mat-input-9", None), "#mat-input-9")
+
+    def test_a_real_id_that_merely_contains_digits_is_not_treated_as_autogenerated(self):
+        # Must not over-match: a real, literal id like "field2" or
+        # "mat-input" (no trailing digits) is still used as-is.
+        self.assertEqual(di._build_selector("field2", "unknown"), "#field2")
+        self.assertEqual(di._build_selector("mat-input", "some_name"), "#mat-input")
+
+
+class TestNameSelector(unittest.TestCase):
+    """Second real bug from the same Juice Shop run: field_name isn't
+    automatically stable either when Angular's Signal Forms [formField]
+    directive wrote it - see _name_selector()'s docstring. The form-instance
+    index ("ng.form1." vs the live "ng.form0.") drifted the same way the
+    Material id did; only the trailing path segment stayed correct."""
+
+    def test_signal_forms_name_matches_on_the_trailing_path_only(self):
+        self.assertEqual(di._name_selector("ng.form1.fullName"), "[name$='.fullName']")
+
+    def test_build_selector_uses_the_suffix_for_an_autogenerated_id_with_a_signal_forms_name(self):
+        self.assertEqual(di._build_selector("mat-input-3", "ng.form1.fullName"), "[name$='.fullName']")
+
+    def test_a_plain_template_written_name_still_matches_exactly(self):
+        self.assertEqual(di._name_selector("first_name"), "[name='first_name']")
 
 
 class TestGuessPlaceholderValue(unittest.TestCase):
@@ -983,6 +1554,40 @@ class TestGuessPlaceholderValue(unittest.TestCase):
     def test_falls_back_to_generic_test_for_unknown_type_and_name(self):
         self.assertEqual(di._guess_placeholder_value("text", name="field_1"), "test")
         self.assertEqual(di._guess_placeholder_value(None), "test")
+
+    def test_unconstrained_number_field_still_gets_the_plain_placeholder(self):
+        self.assertEqual(di._guess_placeholder_value("number", name="qty"), "1")
+
+    def test_number_field_with_a_real_min_gets_a_value_that_satisfies_it(self):
+        """Real bug found live in Juice Shop's Phase 5 measured run
+        (2026-12-04): the generic "1" placeholder failed the live min
+        validator on a required sibling number field (mobileNum,
+        min="1000000"), which left the whole form invalid and blocked
+        every other field's injection attempt from ever reaching a POST."""
+        self.assertEqual(di._guess_placeholder_value("number", name="mobileNum", min_attr="1000000"), "1000000")
+
+    def test_number_field_with_only_a_max_stays_within_it(self):
+        self.assertEqual(di._guess_placeholder_value("number", name="pct", max_attr="0"), "0")
+
+    def test_a_keyword_match_still_wins_over_the_numeric_bounds(self):
+        self.assertEqual(di._guess_placeholder_value("number", name="phone", min_attr="1000000"), "1234567890")
+
+
+class TestNumericSiblingValue(unittest.TestCase):
+    def test_min_present_uses_it(self):
+        self.assertEqual(di._numeric_sibling_value("1000000", "9999999999"), "1000000")
+
+    def test_only_max_present_uses_it_if_below_the_default(self):
+        self.assertEqual(di._numeric_sibling_value(None, "0"), "0")
+
+    def test_only_max_present_above_the_default_keeps_the_default(self):
+        self.assertEqual(di._numeric_sibling_value(None, "100"), "1")
+
+    def test_neither_present_falls_back_to_one(self):
+        self.assertEqual(di._numeric_sibling_value(None, None), "1")
+
+    def test_non_numeric_bounds_are_ignored(self):
+        self.assertEqual(di._numeric_sibling_value("not-a-number", None), "1")
 
 
 class TestXssDetectionGating(unittest.TestCase):
@@ -1363,6 +1968,38 @@ class TestReplyIsTiedToTheAttempt(unittest.TestCase):
         result = self._attempt([self._status_update()])
         self.assertIsNone(result["reply_sha256"])
 
+    def test_body_is_read_eagerly_not_after_the_app_has_moved_on(self):
+        """Real bug found live in Juice Shop's Phase 5 measured run
+        (2026-12-04): a genuine 201 Created was lost reading reply.text() a
+        few lines after the matching response arrived, because by then the
+        SPA's own success handler had already navigated away and evicted
+        Chromium's per-frame network buffer - "Protocol error
+        (Network.getResponseBody): No resource with given identifier
+        found". _OnceReadableResponse's body can only be read once - the
+        second read raises the same way a real evicted response does -
+        proving response_body came from the eager page.on("response", ...)
+        listener (fired once, at event time, before __exit__ returns),
+        not from a later explicit reply.text() call."""
+
+        class _OnceReadableResponse(FakeResponse):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._read_count = 0
+
+            def text(self):
+                self._read_count += 1
+                if self._read_count > 1:
+                    raise RuntimeError(
+                        "Protocol error (Network.getResponseBody): No resource with given identifier found"
+                    )
+                return super().text()
+
+        resp = _OnceReadableResponse(f"{BASE}/api/v4/posts", 201, "created")
+        result = self._attempt([resp])
+        self.assertEqual(result["response_body"], "created")
+        self.assertTrue(result["reply_verified"])
+        self.assertIsNone(result["error"])
+
 
 class TestRedirectReplyChain(unittest.TestCase):
     """
@@ -1426,6 +2063,48 @@ class TestRedirectReplyChain(unittest.TestCase):
         result = self._attempt([post])
         self.assertFalse(result["reply_verified"])
         self.assertIsNone(result["status_code"])
+
+
+class TestVisuallyHiddenFieldTarget(unittest.TestCase):
+    """A target with the HTML `hidden` attribute (Juice Shop's own
+    `<input hidden type="text" id="userId">`, found live in Phase 5) is
+    `field_type="text"`, not "hidden" - B5's _UNFILLABLE_FIELD_TYPES filter
+    only ever sees the `type` attribute, so this field is never excluded and
+    reaches B7 as a real target. Playwright's default page.fill()
+    actionability check requires Visible, which this field never satisfies,
+    so it used to time out instead of being attacked. It's still a real
+    attack target (mass-assignment/IDOR payloads rely on exactly this kind
+    of server-trusted field being reachable without the visible UI), so B7
+    now sets it directly via JS instead of either excluding it or timing
+    out trying to satisfy a visibility check that can never pass."""
+
+    def setUp(self):
+        self._cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def test_hidden_attribute_field_is_set_via_eval_not_fill(self):
+        page = FakePage([None], hidden_selectors={"#userId"})
+        browser = FakeBrowser(page)
+        result = di._execute_one(browser, {}, f"{BASE}/contact", "#userId", "1 OR 1=1", "1_1", di.MATTERMOST, "t")
+
+        self.assertEqual(page.last_filled, "1 OR 1=1")
+        self.assertEqual(page.last_eval_selector, "#userId")
+        # No real browser/response here - what's under test is that the fill
+        # itself succeeds via eval instead of raising a selector timeout.
+        self.assertNotIn("selector", (result["error"] or "").lower())
+
+    def test_visible_field_still_uses_fill_not_eval(self):
+        page = FakePage([None])  # nothing in hidden_selectors - behaves as visible
+        browser = FakeBrowser(page)
+        di._execute_one(browser, {}, f"{BASE}/town-square", "#post_textbox", "hello", "1_1", di.MATTERMOST, "t")
+
+        self.assertEqual(page.last_filled, "hello")
+        self.assertFalse(hasattr(page, "last_eval_selector"))
 
 
 class TestRunPayloadsRoutesIdorProbeItems(unittest.TestCase):
