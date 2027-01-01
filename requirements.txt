@@ -1,9 +1,9 @@
-fastapi==0.136.3
+fastapi==0.170.1
 itsdangerous==2.2.0
-pydantic==2.13.4
-uvicorn==0.47.0
-python-dotenv==1.2.2
+pydantic==2.14.4
+uvicorn==0.58.0
+python-dotenv==1.2.5
 requests==2.34.2
-anthropic==0.124.0
-playwright==1.60.0
-boto3==1.43.89
+anthropic==0.125.0
+playwright==1.66.1
+boto3==1.45.9
